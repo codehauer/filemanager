@@ -14,14 +14,23 @@ Built with [Textual](https://textual.textualize.io/).
 
 ## Requirements
 
-- Python 3.15 or newer
+- Python 3.13 or newer
 - [uv](https://docs.astral.sh/uv/)
 
 ## Getting started
 
 ```sh
 uv sync
-uv run python -m filemanager.ui
+uv run filemanager
+```
+
+`uv run python -m filemanager.ui` works as well.
+
+To install the `filemanager` command for your user, so you can start it from anywhere:
+
+```sh
+uv tool install .
+filemanager
 ```
 
 The index is stored in a SQLite file called `database.db` in the **current working directory**. It is created on first start. If you start the app from a different directory, you get a different (empty) index.

@@ -1,9 +1,14 @@
 [project]
 name = "filemanager"
 version = "0.1.0"
-description = "Add your description here"
+description = "Terminal app for finding and deleting duplicate files"
 readme = "README.md"
-requires-python = ">=3.15"
+requires-python = ">=3.13"
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Filesystems",
+]
 dependencies = [
     "textual>=8.2.8",
     "textual-fspicker>=1.1.0",
@@ -15,7 +20,7 @@ dev = [
 ]
 
 [project.scripts]
-filemanager = "filemanager.main:main"
+filemanager = "filemanager.ui:main"
 
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]

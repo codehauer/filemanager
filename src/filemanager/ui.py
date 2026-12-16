@@ -721,5 +721,9 @@ class FileManagerApp(App[None]):
         return next((source for source in self.load_sources() if str(source.id) == row_key.value), None)
 
 
-if __name__ == "__main__":
+def main() -> None:
     FileManagerApp().run()
+
+
+if __name__ == "__main__":
+    main()
