@@ -1,0 +1,26 @@
+[project]
+name = "filemanager"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "textual>=8.2.8",
+    "textual-fspicker>=1.1.0",
+]
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+]
+
+[project.scripts]
+filemanager = "filemanager.main:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pyright]
+include = ["src"]
+typeCheckingMode = "strict"
