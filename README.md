@@ -9,6 +9,7 @@ Built with [Textual](https://textual.textualize.io/).
 - **Sources**: register any folder under a name. Type the path or pick it in a folder browser.
 - **Background indexing**: files are hashed in a background thread with a live progress bar, so the UI keeps responding. Several sources can be indexed at once.
 - **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file. Can be turned off per source.
+- **PDF text**: text in PDF files is extracted with [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) while indexing and stored with the file.
 - **Duplicate detection**: files count as duplicates when they have the same size and SHA-256 hash.
 - **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
@@ -74,6 +75,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 
 - Indexing walks the source folder recursively and stores each file's path, size and SHA-256 hash.
 - Images (BMP, JPEG, PNG, TIFF, WebP) are also searched for text, unless OCR is turned off for the source. Changing the setting only affects images indexed afterwards. The OCR models are downloaded the first time an image is indexed. Large photos can take many seconds each.
+- Text is also extracted from PDFs, regardless of the OCR setting. Scanned PDFs without a text layer are stored without text.
 - Files larger than **100 MiB** are skipped.
 - Re-indexing a source adds only files whose path is not in the index yet. It does not notice files that were changed, moved or deleted outside the app.
 - Duplicates are only searched **within one source**, not across sources.
@@ -93,8 +95,9 @@ The database has two tables:
 src/filemanager/
 ├── entities.py   # File and Source dataclasses
 ├── database.py   # SQLite schema and queries
-├── crawler.py    # Walks a source, hashes its files and reads text from images
+├── crawler.py    # Walks a source, hashes its files and reads text from images and PDFs
 ├── ocr.py        # Reads text from images with PaddleOCR
+├── pdf.py        # Extracts text from PDFs with pypdfium2
 ├── tasks.py      # Finds duplicate groups, deletes files
 └── ui.py         # Textual app: screens, dialogs, widgets
 ```
