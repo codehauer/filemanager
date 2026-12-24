@@ -11,16 +11,19 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, ProgressBar, Static, Tree
+from textual.timer import Timer
+from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList, ProgressBar, Static, Tree
 from textual_fspicker import SelectDirectory
 
 from filemanager.crawler import index_files
-from filemanager.database import add_source, create_tables, delete_source, get_files, get_sources, set_source_ocr
-from filemanager.entities import File, Source
+from filemanager.database import add_source, create_tables, delete_source, get_files, get_sources, has_text, search_files, set_source_ocr
+from filemanager.entities import File, SearchResult, Source
 from filemanager.tasks import find_file_duplicates, remove_file
 
 
 THEME = "tokyo-night"
+
+MAX_SEARCH_RESULTS = 100
 
 
 def format_size(size_bytes: int) -> str:
@@ -419,6 +422,120 @@ class DuplicatesScreen(Screen[None]):
             self.dismiss(None)
 
 
+class SearchScreen(Screen[None]):
+    """Searches the text content of the files within a source while typing."""
+
+    DEFAULT_CSS = """
+    #query {
+        margin: 1 2 0 2;
+    }
+
+    #results-panel {
+        height: 1fr;
+        margin: 1 2;
+        border: round $primary;
+        border-title-color: $accent;
+        border-title-style: bold;
+        border-subtitle-color: $text-muted;
+    }
+
+    #results {
+        height: 1fr;
+        border: none;
+        background: transparent;
+    }
+
+    #message {
+        width: 1fr;
+        height: 1fr;
+        content-align: center middle;
+        text-align: center;
+        color: $text-muted;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "back", "Back"),
+        Binding("down", "focus_results", "Results"),
+    ]
+
+    def __init__(self, connection: Connection, source: Source) -> None:
+        super().__init__()
+        self._connection = connection
+        self._source = source
+        self._search_timer: Timer | None = None
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        yield Input(placeholder='Search text, use "quotes" for exact phrases', id="query")
+        with Container(id="results-panel") as panel:
+            panel.border_title = f"⌕ Search in {self._source.name}"
+            yield OptionList(id="results")
+            yield Static(id="message", markup=False)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.sub_title = f"Search in {self._source.name}"
+        self._search()
+        self.query_one("#query", Input).focus()
+
+    @on(Input.Changed, "#query")
+    def _query_changed(self) -> None:
+        # Wait for a short pause in typing instead of searching for every single letter.
+        if self._search_timer is not None:
+            self._search_timer.stop()
+        self._search_timer = self.set_timer(0.2, self._search)
+
+    def _search(self) -> None:
+        text = self.query_one("#query", Input).value
+        try:
+            results = search_files(self._connection, self._source, text, MAX_SEARCH_RESULTS)
+            searchable = has_text(self._connection, self._source)
+        except DatabaseError as error:
+            self.notify(str(error), title="Search failed", severity="error")
+            return
+
+        option_list = self.query_one("#results", OptionList)
+        option_list.clear_options()
+        option_list.add_options([self._result_label(result) for result in results])
+        option_list.display = bool(results)
+
+        if not searchable:
+            message = "No text has been indexed in this source yet."
+        elif not text.strip():
+            message = "Type to search the text of the PDFs and images in this source."
+        else:
+            message = "No files found."
+        label = self.query_one("#message", Static)
+        label.update(message)
+        label.display = not results
+
+        count = f"first {MAX_SEARCH_RESULTS} files" if len(results) == MAX_SEARCH_RESULTS else plural(len(results), "file")
+        self.query_one("#results-panel", Container).border_subtitle = f"{count} · best matches first" if results else ""
+
+    def _result_label(self, result: SearchResult) -> Text:
+        path = Path(result.file.path)
+        source_path = Path(self._source.path)
+        shown = path.relative_to(source_path) if path.is_relative_to(source_path) else path
+        folder = "" if str(shown.parent) == "." else f"{shown.parent}/"
+
+        label = Text.assemble((folder, "dim"), (shown.name, "bold"), (f"  {format_size(result.file.size_bytes)}", "cyan"), "\n")
+        for text, is_match in result.snippet:
+            # Line breaks and control characters from the file would break the layout.
+            clean = "".join(char if char.isprintable() else " " for char in text)
+            label.append(clean, "bold yellow" if is_match else "dim")
+        label.append("\n")
+        return label
+
+    def action_focus_results(self) -> None:
+        option_list = self.query_one("#results", OptionList)
+        if option_list.option_count > 0:
+            option_list.focus()
+
+    def action_back(self) -> None:
+        self.dismiss(None)
+
+
 class IndexProgress(Horizontal):
     """One line of the indexing panel: source name, progress bar and file counter."""
 
@@ -510,6 +627,7 @@ class FileManagerApp(App[None]):
         Binding("a", "add_source", "Add source"),
         Binding("i", "index_source", "(Re)index"),
         Binding("d", "show_duplicates", "Duplicates"),
+        Binding("s,slash", "search", "Search"),
         Binding("o", "toggle_ocr", "OCR on/off"),
         Binding("x,delete", "delete_source", "Delete source"),
         Binding("q", "quit", "Quit"),
@@ -534,7 +652,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates · o OCR · x delete"
+            panel.border_subtitle = "a add · i index · d duplicates · s search · o OCR · x delete"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(
@@ -779,6 +897,15 @@ class FileManagerApp(App[None]):
 
         # Refresh the file counts once the screen is closed, since files may have been deleted there.
         self.push_screen(DuplicatesScreen(self._connection, source, groups), lambda _: self.refresh_sources())
+
+    # Searching
+
+    def action_search(self) -> None:
+        source = self._selected_source()
+        if source is None:
+            self.notify("Add or select a source first.", severity="warning")
+            return
+        self.push_screen(SearchScreen(self._connection, source))
 
     # Helpers
 

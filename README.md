@@ -10,6 +10,7 @@ Built with [Textual](https://textual.textualize.io/).
 - **Background indexing**: files are hashed in a background thread with a live progress bar, so the UI keeps responding. Several sources can be indexed at once.
 - **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file. Can be turned off per source.
 - **PDF text**: text in PDF files is extracted with [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) while indexing and stored with the file.
+- **Full text search**: search the text of the PDFs and images in a source while typing, with highlighted matches.
 - **Duplicate detection**: files count as duplicates when they have the same size and SHA-256 hash.
 - **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
@@ -43,6 +44,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 2. Select the source in the table and press `i` to index it. The progress appears at the bottom of the screen.
 3. Press `d` to open the duplicates of the selected source.
 4. In the duplicates view, move to a file and press `x` (or `Del`) to delete it. Confirm with `y`.
+5. Press `s` to search the text of the files in the selected source.
 
 ### Key bindings
 
@@ -53,6 +55,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 | `a` | Add a source |
 | `i` | Index or re-index the selected source |
 | `d` | Show duplicates in the selected source |
+| `s` / `/` | Search the text of the files in the selected source |
 | `o` | Turn OCR on or off for the selected source |
 | `x` / `Del` | Delete the selected source from the index |
 | `q` | Quit |
@@ -62,6 +65,13 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 | Key | Action |
 | --- | --- |
 | `x` / `Del` | Delete the selected file |
+| `Esc` | Back to the sources |
+
+**Search**
+
+| Key | Action |
+| --- | --- |
+| `↓` | Move to the results |
 | `Esc` | Back to the sources |
 
 **Delete confirmation**
@@ -76,13 +86,14 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 - Indexing walks the source folder recursively and stores each file's path, size and SHA-256 hash.
 - Images (BMP, JPEG, PNG, TIFF, WebP) are also searched for text, unless OCR is turned off for the source. Changing the setting only affects images indexed afterwards. The OCR models are downloaded the first time an image is indexed. Large photos can take many seconds each.
 - Text is also extracted from PDFs, regardless of the OCR setting. Scanned PDFs without a text layer are stored without text.
+- The search uses SQLite's [FTS5](https://www.sqlite.org/fts5.html). A file has to contain all searched words. Words also match longer words that start with them (`rech` finds `Rechnung`), but not ones that only contain them. Case and accents are ignored, and `"quoted phrases"` have to match exactly. The best 100 matches are shown.
 - Files larger than **100 MiB** are skipped.
 - Re-indexing a source adds only files whose path is not in the index yet. It does not notice files that were changed, moved or deleted outside the app.
 - Duplicates are only searched **within one source**, not across sources.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
 - Deleting a file removes it from disk **and** from the index. This cannot be undone.
 
-The database has two tables:
+The database has two tables, plus the search index `files_fts`, which triggers keep in sync with `files`:
 
 | Table | Columns |
 | --- | --- |
@@ -98,6 +109,7 @@ src/filemanager/
 ├── crawler.py    # Walks a source, hashes its files and reads text from images and PDFs
 ├── ocr.py        # Reads text from images with PaddleOCR
 ├── pdf.py        # Extracts text from PDFs with pypdfium2
+├── search.py     # Parses search input, builds text snippets
 ├── tasks.py      # Finds duplicate groups, deletes files
 └── ui.py         # Textual app: screens, dialogs, widgets
 ```

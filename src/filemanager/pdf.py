@@ -35,7 +35,9 @@ def _read_pages(pdf_path: Path) -> list[str]:
         for index in range(len(document)):
             page = document[index]
             text_page = page.get_textpage()
-            pages.append(text_page.get_text_bounded().replace("\r\n", "\n").strip())
+            text = text_page.get_text_bounded().replace("\r\n", "\n")
+            # PDFium marks words that are hyphenated at the end of a line with \x02. Join them, so they can be searched.
+            pages.append(text.replace("\x02", "").strip())
             text_page.close()
             page.close()
     return pages

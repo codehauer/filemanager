@@ -1,6 +1,7 @@
 from dataclasses import replace
 from sqlite3 import Connection
-from filemanager.entities import File, Source
+from filemanager.entities import File, SearchResult, Source
+from filemanager.search import create_snippet, parse_search, to_fts_query
 
 statements = [
     """
@@ -26,6 +27,34 @@ statements = [
     """,
 ]
 
+# The full text index over files.text_content. It only stores the index, the text itself stays in files.
+# The triggers keep it up to date, so no other code has to care about it.
+search_statements = [
+    """
+    CREATE VIRTUAL TABLE files_fts USING fts5(
+        text_content, content='files', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+    )
+    """,
+    """
+    CREATE TRIGGER files_fts_insert AFTER INSERT ON files BEGIN
+        INSERT INTO files_fts (rowid, text_content) VALUES (new.id, new.text_content);
+    END
+    """,
+    """
+    CREATE TRIGGER files_fts_delete AFTER DELETE ON files BEGIN
+        INSERT INTO files_fts (files_fts, rowid, text_content) VALUES ('delete', old.id, old.text_content);
+    END
+    """,
+    """
+    CREATE TRIGGER files_fts_update AFTER UPDATE OF text_content ON files BEGIN
+        INSERT INTO files_fts (files_fts, rowid, text_content) VALUES ('delete', old.id, old.text_content);
+        INSERT INTO files_fts (rowid, text_content) VALUES (new.id, new.text_content);
+    END
+    """,
+    # Adds the files that were indexed before the search existed.
+    "INSERT INTO files_fts (files_fts) VALUES ('rebuild')",
+]
+
 def create_tables(connection: Connection) -> None:
     cursor = connection.cursor()
 
@@ -35,6 +64,16 @@ def create_tables(connection: Connection) -> None:
     # Databases created by older versions do not have these columns yet.
     add_missing_column(connection, "files", "text_content", "TEXT")
     add_missing_column(connection, "sources", "ocr_enabled", "INTEGER NOT NULL DEFAULT 1")
+    create_search_index(connection)
+
+def create_search_index(connection: Connection) -> None:
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'files_fts'").fetchone() is not None:
+        return
+    # In one transaction, so that an interruption cannot leave a half filled index behind.
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for statement in search_statements:
+            connection.execute(statement)
 
 def add_missing_column(connection: Connection, table: str, column: str, definition: str) -> None:
     cursor = connection.cursor()
@@ -131,3 +170,28 @@ def find_duplicates(connection: Connection, source: Source) -> list[File]:
          ORDER BY size_bytes DESC, hash, path""", (source.id, source.id))
     rows = cursor.fetchall()
     return list(map(lambda s: File(s[0], s[1], s[2],s[3],s[4],s[5]), rows))
+
+def has_text(connection: Connection, source: Source) -> bool:
+    """Whether any file of a source has text that can be searched."""
+    cursor = connection.execute("SELECT 1 FROM files WHERE source_id = ? AND text_content IS NOT NULL LIMIT 1", (source.id,))
+    return cursor.fetchone() is not None
+
+def search_files(connection: Connection, source: Source, text: str, limit: int = 100) -> list[SearchResult]:
+    """Finds the files of a source whose text content contains the searched text, best matches first."""
+    terms = parse_search(text)
+    if not terms:
+        return []
+
+    cursor = connection.execute(
+        """
+        SELECT files.id, files.source_id, files.path, files.size_bytes, files.hash, files.text_content
+        FROM files_fts
+        JOIN files ON files.id = files_fts.rowid
+        WHERE files_fts MATCH ? AND files.source_id = ?
+        ORDER BY files_fts.rank, files.path
+        LIMIT ?
+        """,
+        (to_fts_query(terms), source.id, limit),
+    )
+    rows: list[tuple[int, int, str, int, str, str]] = cursor.fetchall()
+    return [SearchResult(File(*row), create_snippet(row[5], terms)) for row in rows]
