@@ -5,6 +5,7 @@ from sqlite3 import Connection
 
 from filemanager.database import add_file, file_exists
 from filemanager.entities import File, Source
+from filemanager.ocr import get_image_text, is_image
 
 ProgressCallback = Callable[[int, int], None]
 """Called with (files done, total files) while indexing."""
@@ -28,7 +29,9 @@ def index_files(connection: Connection, source: Source, on_progress: ProgressCal
                 with open(path, "rb") as f:
                     digest = hashlib.file_digest(f, "sha256").hexdigest()
 
-                add_file(connection, File(id=None, source_id=source.id, path=str(path), size_bytes=path.stat().st_size, hash=digest))
+                text_content = get_image_text(path) if is_image(path) else None
+
+                add_file(connection, File(id=None, source_id=source.id, path=str(path), size_bytes=path.stat().st_size, hash=digest, text_content=text_content))
 
             if on_progress is not None:
                 on_progress(done, total)

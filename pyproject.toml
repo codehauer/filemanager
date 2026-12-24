@@ -10,6 +10,8 @@ classifiers = [
     "Topic :: System :: Filesystems",
 ]
 dependencies = [
+    "paddleocr>=3.8.0",
+    "paddlepaddle>=3.3.1",
     "textual>=8.2.8",
     "textual-fspicker>=1.1.0",
 ]
@@ -28,4 +30,5 @@ build-backend = "uv_build"
 
 [tool.pyright]
 include = ["src"]
+stubPath = "typings"
 typeCheckingMode = "strict"

@@ -16,7 +16,8 @@ statements = [
         source_id INTEGER NOT NULL REFERENCES sources (id),
         path TEXT NOT NULL,
         size_bytes INTEGER NOT NULL,
-        hash TEXT NOT NULL
+        hash TEXT NOT NULL,
+        text_content TEXT
     )
     """,
     """
@@ -29,6 +30,11 @@ def create_tables(connection: Connection) -> None:
 
     for statement in statements:
         cursor.execute(statement)
+
+    # Databases created before text_content existed do not have the column yet.
+    columns = [row[1] for row in cursor.execute("PRAGMA table_info(files)")]
+    if "text_content" not in columns:
+        cursor.execute("ALTER TABLE files ADD COLUMN text_content TEXT")
 
 def file_exists(connection: Connection, source_id: int, path: str) -> bool:
     cursor = connection.cursor()
@@ -43,7 +49,7 @@ def get_files_with_duplicates(connection: Connection, source_id: int) -> list[Fi
     cursor = connection.cursor()
     cursor.execute(
         """
-        SELECT id, source_id, path, size_bytes, hash
+        SELECT id, source_id, path, size_bytes, hash, text_content
         FROM files
         WHERE source_id = :source_id
           AND (size_bytes, hash) IN (
@@ -57,12 +63,12 @@ def get_files_with_duplicates(connection: Connection, source_id: int) -> list[Fi
         """,
         {"source_id": source_id},
     )
-    rows: list[tuple[int, int, str, int, str]] = cursor.fetchall()
+    rows: list[tuple[int, int, str, int, str, str | None]] = cursor.fetchall()
     return [File(*row) for row in rows]
 
 def add_file(connection: Connection, file: File) -> File:
     cursor = connection.cursor()
-    cursor.execute("INSERT INTO files (source_id, path, size_bytes, hash) VALUES (?, ?, ?, ?)", (file.source_id, file.path, file.size_bytes, file.hash))
+    cursor.execute("INSERT INTO files (source_id, path, size_bytes, hash, text_content) VALUES (?, ?, ?, ?, ?)", (file.source_id, file.path, file.size_bytes, file.hash, file.text_content))
     connection.commit()
     return replace(file, id=cursor.lastrowid)
 
@@ -81,9 +87,9 @@ def get_sources(connection: Connection) -> list[Source]:
 
 def get_files(connection: Connection) -> list[File]:
     cursor = connection.cursor()
-    cursor.execute("SELECT id, source_id, path, size_bytes, hash FROM files")
-    rows: list[tuple[int, int, str, int, str]] = cursor.fetchall()
-    return list(map(lambda s: File(id=s[0], source_id=s[1], path=s[2], size_bytes=s[3], hash=s[4]), rows))
+    cursor.execute("SELECT id, source_id, path, size_bytes, hash, text_content FROM files")
+    rows: list[tuple[int, int, str, int, str, str | None]] = cursor.fetchall()
+    return list(map(lambda s: File(id=s[0], source_id=s[1], path=s[2], size_bytes=s[3], hash=s[4], text_content=s[5]), rows))
 
 def delete_file(connection: Connection, file: File):
     id = file.id
@@ -92,3 +98,14 @@ def delete_file(connection: Connection, file: File):
     cursor = connection.cursor()
     cursor.execute("DELETE FROM files WHERE id = ?", (id,))
     connection.commit()
+
+def find_duplicates(connection: Connection, source: Source) -> list[File]:
+    cursor = connection.cursor()
+    cursor.execute("""SELECT id, source_id, path, size_bytes, hash, text_content FROM files
+         WHERE source_id = ? AND hash IN (
+             SELECT hash FROM files WHERE source_id = ?
+             GROUP BY hash HAVING COUNT(*) > 1
+         )
+         ORDER BY size_bytes DESC, hash, path""", (source.id, source.id))
+    rows = cursor.fetchall()
+    return list(map(lambda s: File(s[0], s[1], s[2],s[3],s[4],s[5]), rows))

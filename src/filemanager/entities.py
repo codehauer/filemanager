@@ -8,6 +8,7 @@ class File:
     path: str
     size_bytes: int
     hash: str
+    text_content: Optional[str] = None
 
 @dataclass
 class Source:

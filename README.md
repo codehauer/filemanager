@@ -8,6 +8,7 @@ Built with [Textual](https://textual.textualize.io/).
 
 - **Sources**: register any folder under a name. Type the path or pick it in a folder browser.
 - **Background indexing**: files are hashed in a background thread with a live progress bar, so the UI keeps responding. Several sources can be indexed at once.
+- **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file.
 - **Duplicate detection**: files count as duplicates when they have the same size and SHA-256 hash.
 - **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
@@ -70,6 +71,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 ## How it works
 
 - Indexing walks the source folder recursively and stores each file's path, size and SHA-256 hash.
+- Images (BMP, JPEG, PNG, TIFF, WebP) are also searched for text. The OCR models are downloaded the first time an image is indexed. Large photos can take many seconds each.
 - Files larger than **100 MiB** are skipped.
 - Re-indexing a source adds only files whose path is not in the index yet. It does not notice files that were changed, moved or deleted outside the app.
 - Duplicates are only searched **within one source**, not across sources.
@@ -80,7 +82,7 @@ The database has two tables:
 | Table | Columns |
 | --- | --- |
 | `sources` | `id`, `name`, `path` |
-| `files` | `id`, `source_id`, `path`, `size_bytes`, `hash` |
+| `files` | `id`, `source_id`, `path`, `size_bytes`, `hash`, `text_content` (optional) |
 
 ## Project structure
 
@@ -88,7 +90,8 @@ The database has two tables:
 src/filemanager/
 ├── entities.py   # File and Source dataclasses
 ├── database.py   # SQLite schema and queries
-├── crawler.py    # Walks a source and hashes its files
+├── crawler.py    # Walks a source, hashes its files and reads text from images
+├── ocr.py        # Reads text from images with PaddleOCR
 ├── tasks.py      # Finds duplicate groups, deletes files
 └── ui.py         # Textual app: screens, dialogs, widgets
 ```

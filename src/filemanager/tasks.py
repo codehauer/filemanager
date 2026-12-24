@@ -2,7 +2,7 @@ from itertools import groupby
 from sqlite3 import Connection
 from pathlib import Path
 
-from filemanager.database import get_files_with_duplicates, delete_file
+from filemanager.database import find_duplicates, delete_file
 from filemanager.entities import Source, File
 
 def find_file_duplicates(connection: Connection, source: Source) -> list[list[File]]:
@@ -15,9 +15,11 @@ def find_file_duplicates(connection: Connection, source: Source) -> list[list[Fi
     if source.id is None:
         raise ValueError("source must be saved with add_source before searching it")
 
-    files = get_files_with_duplicates(connection, source.id)
+    files = find_duplicates(connection, source)
+    groups = [list(group) for _, group in groupby(files, key=lambda file: (file.size_bytes, file.hash))]
 
-    return [list(group) for _, group in groupby(files, key=lambda file: (file.size_bytes, file.hash))]
+    # find_duplicates only compares hashes, so a file whose size differs can end up alone
+    return [group for group in groups if len(group) > 1]
 
 def remove_file(connection: Connection, file: File):
     file_path = Path(file.path)
