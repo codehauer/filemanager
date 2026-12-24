@@ -7,7 +7,8 @@ statements = [
     CREATE TABLE IF NOT EXISTS sources (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
-        path TEXT NOT NULL
+        path TEXT NOT NULL,
+        ocr_enabled INTEGER NOT NULL DEFAULT 1
     )
     """,
     """
@@ -31,10 +32,15 @@ def create_tables(connection: Connection) -> None:
     for statement in statements:
         cursor.execute(statement)
 
-    # Databases created before text_content existed do not have the column yet.
-    columns = [row[1] for row in cursor.execute("PRAGMA table_info(files)")]
-    if "text_content" not in columns:
-        cursor.execute("ALTER TABLE files ADD COLUMN text_content TEXT")
+    # Databases created by older versions do not have these columns yet.
+    add_missing_column(connection, "files", "text_content", "TEXT")
+    add_missing_column(connection, "sources", "ocr_enabled", "INTEGER NOT NULL DEFAULT 1")
+
+def add_missing_column(connection: Connection, table: str, column: str, definition: str) -> None:
+    cursor = connection.cursor()
+    columns = [row[1] for row in cursor.execute(f"PRAGMA table_info({table})")]
+    if column not in columns:
+        cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 def file_exists(connection: Connection, source_id: int, path: str) -> bool:
     cursor = connection.cursor()
@@ -75,9 +81,16 @@ def add_file(connection: Connection, file: File) -> File:
 
 def add_source(connection: Connection, source: Source) -> Source:
     cursor = connection.cursor()
-    cursor.execute("INSERT INTO sources (name, path) VALUES (?, ?)", (source.name, source.path))
+    cursor.execute("INSERT INTO sources (name, path, ocr_enabled) VALUES (?, ?, ?)", (source.name, source.path, source.ocr_enabled))
     connection.commit()
     return replace(source, id=cursor.lastrowid)
+
+def set_source_ocr(connection: Connection, source: Source, enabled: bool) -> None:
+    """Sets whether text is read from the images of a source when it is indexed."""
+    if source.id is None:
+        raise ValueError("Source does not have an id.")
+    with connection:
+        connection.execute("UPDATE sources SET ocr_enabled = ? WHERE id = ?", (enabled, source.id))
 
 def delete_source(connection: Connection, source: Source) -> None:
     """Removes a source and all of its files from the index. The files on disk are kept."""
@@ -90,9 +103,9 @@ def delete_source(connection: Connection, source: Source) -> None:
 
 def get_sources(connection: Connection) -> list[Source]:
     cursor = connection.cursor()
-    cursor.execute("SELECT id, name, path FROM sources")
-    rows: list[tuple[int, str, str]] = cursor.fetchall()
-    return list(map(lambda s: Source(id=s[0], name=s[1], path=s[2]), rows))
+    cursor.execute("SELECT id, name, path, ocr_enabled FROM sources")
+    rows: list[tuple[int, str, str, int]] = cursor.fetchall()
+    return list(map(lambda s: Source(id=s[0], name=s[1], path=s[2], ocr_enabled=bool(s[3])), rows))
 
 def get_files(connection: Connection) -> list[File]:
     cursor = connection.cursor()

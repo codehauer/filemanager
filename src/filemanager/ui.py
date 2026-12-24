@@ -11,11 +11,11 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, DataTable, Footer, Header, Input, Label, ProgressBar, Static, Tree
+from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, ProgressBar, Static, Tree
 from textual_fspicker import SelectDirectory
 
 from filemanager.crawler import index_files
-from filemanager.database import add_source, create_tables, delete_source, get_files, get_sources
+from filemanager.database import add_source, create_tables, delete_source, get_files, get_sources, set_source_ocr
 from filemanager.entities import File, Source
 from filemanager.tasks import find_file_duplicates, remove_file
 
@@ -106,6 +106,10 @@ class AddSourceScreen(ModalScreen[Source | None]):
         margin-top: 1;
     }
 
+    #ocr {
+        margin-top: 1;
+    }
+
     #error {
         color: $error;
         height: auto;
@@ -148,6 +152,7 @@ class AddSourceScreen(ModalScreen[Source | None]):
             with Horizontal(id="path-row"):
                 yield Input(placeholder="e.g. ~/Downloads", id="path")
                 yield Button("Browse…", id="browse")
+            yield Checkbox("Read text in images (OCR), makes indexing slower", value=True, id="ocr")
             yield Label("", id="error")
             with Horizontal(id="buttons"):
                 yield Button("Cancel", variant="default", id="cancel")
@@ -172,7 +177,8 @@ class AddSourceScreen(ModalScreen[Source | None]):
             error.update(f"✖ {path} is not a directory.")
             return
 
-        self.dismiss(Source(id=None, name=name, path=str(path)))
+        ocr_enabled = self.query_one("#ocr", Checkbox).value
+        self.dismiss(Source(id=None, name=name, path=str(path), ocr_enabled=ocr_enabled))
 
     @on(Button.Pressed, "#cancel")
     def action_cancel(self) -> None:
@@ -504,6 +510,7 @@ class FileManagerApp(App[None]):
         Binding("a", "add_source", "Add source"),
         Binding("i", "index_source", "(Re)index"),
         Binding("d", "show_duplicates", "Duplicates"),
+        Binding("o", "toggle_ocr", "OCR on/off"),
         Binding("x,delete", "delete_source", "Delete source"),
         Binding("q", "quit", "Quit"),
     ]
@@ -527,7 +534,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates · x delete"
+            panel.border_subtitle = "a add · i index · d duplicates · o OCR · x delete"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(
@@ -548,6 +555,7 @@ class FileManagerApp(App[None]):
         table = self._table()
         table.add_column("Name", key="name")
         table.add_column("Path", key="path")
+        table.add_column("OCR", key="ocr")
         table.add_column(Text("Files"), key="files")
         table.add_column(Text("Size"), key="size")
         self.refresh_sources()
@@ -580,6 +588,7 @@ class FileManagerApp(App[None]):
             table.add_row(
                 Text(source.name, style="bold"),
                 Text(source.path, style="dim"),
+                Text("on", style="green") if source.ocr_enabled else Text("off", style="dim"),
                 self._file_count_cell(source),
                 self._size_cell(source),
                 key=str(source.id),
@@ -630,6 +639,30 @@ class FileManagerApp(App[None]):
         self.refresh_sources()
         self._table().move_cursor(row=self._table().get_row_index(str(saved.id)))
         self.notify("Press i to index it.", title=f"Added {saved.name}")
+
+    # Turning OCR on or off for a source
+
+    def action_toggle_ocr(self) -> None:
+        source = self._selected_source()
+        if source is None or source.id is None:
+            self.notify("Add or select a source first.", severity="warning")
+            return
+        if source.id in self._indexing:
+            self.notify(f"{source.name} is still being indexed, try again when it is done.", severity="warning")
+            return
+
+        enabled = not source.ocr_enabled
+        try:
+            set_source_ocr(self._connection, source, enabled)
+        except DatabaseError as error:
+            self.notify(str(error), title=f"Could not change {source.name}", severity="error")
+            return
+
+        self.refresh_sources()
+        self.notify(
+            "Applies to newly indexed images. Files already in the index stay as they are.",
+            title=f"OCR {'enabled' if enabled else 'disabled'} for {source.name}",
+        )
 
     # Deleting a source
 

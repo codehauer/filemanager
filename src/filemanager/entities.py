@@ -15,3 +15,4 @@ class Source:
     id: Optional[int]
     name: str
     path: str
+    ocr_enabled: bool = True

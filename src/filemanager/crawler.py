@@ -29,7 +29,7 @@ def index_files(connection: Connection, source: Source, on_progress: ProgressCal
                 with open(path, "rb") as f:
                     digest = hashlib.file_digest(f, "sha256").hexdigest()
 
-                text_content = get_image_text(path) if is_image(path) else None
+                text_content = get_image_text(path) if source.ocr_enabled and is_image(path) else None
 
                 add_file(connection, File(id=None, source_id=source.id, path=str(path), size_bytes=path.stat().st_size, hash=digest, text_content=text_content))
 

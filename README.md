@@ -8,7 +8,7 @@ Built with [Textual](https://textual.textualize.io/).
 
 - **Sources**: register any folder under a name. Type the path or pick it in a folder browser.
 - **Background indexing**: files are hashed in a background thread with a live progress bar, so the UI keeps responding. Several sources can be indexed at once.
-- **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file.
+- **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file. Can be turned off per source.
 - **Duplicate detection**: files count as duplicates when they have the same size and SHA-256 hash.
 - **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
@@ -38,7 +38,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 
 ## Usage
 
-1. Press `a` to add a source. Give it a name and choose the folder to index.
+1. Press `a` to add a source. Give it a name, choose the folder to index and whether to read text in its images (OCR).
 2. Select the source in the table and press `i` to index it. The progress appears at the bottom of the screen.
 3. Press `d` to open the duplicates of the selected source.
 4. In the duplicates view, move to a file and press `x` (or `Del`) to delete it. Confirm with `y`.
@@ -52,6 +52,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 | `a` | Add a source |
 | `i` | Index or re-index the selected source |
 | `d` | Show duplicates in the selected source |
+| `o` | Turn OCR on or off for the selected source |
 | `x` / `Del` | Delete the selected source from the index |
 | `q` | Quit |
 
@@ -72,7 +73,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 ## How it works
 
 - Indexing walks the source folder recursively and stores each file's path, size and SHA-256 hash.
-- Images (BMP, JPEG, PNG, TIFF, WebP) are also searched for text. The OCR models are downloaded the first time an image is indexed. Large photos can take many seconds each.
+- Images (BMP, JPEG, PNG, TIFF, WebP) are also searched for text, unless OCR is turned off for the source. Changing the setting only affects images indexed afterwards. The OCR models are downloaded the first time an image is indexed. Large photos can take many seconds each.
 - Files larger than **100 MiB** are skipped.
 - Re-indexing a source adds only files whose path is not in the index yet. It does not notice files that were changed, moved or deleted outside the app.
 - Duplicates are only searched **within one source**, not across sources.
@@ -83,7 +84,7 @@ The database has two tables:
 
 | Table | Columns |
 | --- | --- |
-| `sources` | `id`, `name`, `path` |
+| `sources` | `id`, `name`, `path`, `ocr_enabled` |
 | `files` | `id`, `source_id`, `path`, `size_bytes`, `hash`, `text_content` (optional) |
 
 ## Project structure
