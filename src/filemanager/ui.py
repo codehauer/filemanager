@@ -2,7 +2,7 @@ from contextlib import closing
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from sqlite3 import Connection, connect
+from sqlite3 import Connection, Error as DatabaseError, connect
 from typing import cast
 
 from rich.text import Text
@@ -15,7 +15,7 @@ from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Pro
 from textual_fspicker import SelectDirectory
 
 from filemanager.crawler import index_files
-from filemanager.database import add_source, create_tables, get_files, get_sources
+from filemanager.database import add_source, create_tables, delete_source, get_files, get_sources
 from filemanager.entities import File, Source
 from filemanager.tasks import find_file_duplicates, remove_file
 
@@ -204,7 +204,7 @@ class AddSourceScreen(ModalScreen[Source | None]):
 
 
 class ConfirmDeleteScreen(ModalScreen[bool]):
-    """Asks whether a file should really be deleted. Returns True to delete."""
+    """Asks whether something should really be deleted. Returns True to delete."""
 
     DEFAULT_CSS = """
     ConfirmDeleteScreen {
@@ -222,7 +222,7 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
         background: $surface;
     }
 
-    #file {
+    #subject {
         text-style: bold;
         margin: 1 0;
     }
@@ -247,16 +247,19 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
         Binding("y", "confirm", "Delete"),
     ]
 
-    def __init__(self, file: File) -> None:
+    def __init__(self, title: str, message: str, subject: str, warning: str) -> None:
         super().__init__()
-        self._file = file
+        self._title = title
+        self._message = message
+        self._subject = subject
+        self._warning = warning
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog") as dialog:
-            dialog.border_title = "🗑 Delete file"
-            yield Label("This file will be deleted from disk and removed from the index:")
-            yield Label(f"{self._file.path} ({format_size(self._file.size_bytes)})", id="file")
-            yield Label("This cannot be undone.", id="warning")
+            dialog.border_title = f"🗑 {self._title}"
+            yield Label(self._message)
+            yield Label(self._subject, id="subject", markup=False)
+            yield Label(self._warning, id="warning")
             with Horizontal(id="buttons"):
                 yield Button("Cancel", variant="default", id="cancel")
                 yield Button("Delete", variant="error", id="delete")
@@ -386,7 +389,13 @@ class DuplicatesScreen(Screen[None]):
             if confirmed:
                 self._delete(file)
 
-        self.app.push_screen(ConfirmDeleteScreen(file), on_answer)  # pyright: ignore[reportUnknownMemberType]
+        dialog = ConfirmDeleteScreen(
+            title="Delete file",
+            message="This file will be deleted from disk and removed from the index:",
+            subject=f"{file.path} ({format_size(file.size_bytes)})",
+            warning="This cannot be undone.",
+        )
+        self.app.push_screen(dialog, on_answer)  # pyright: ignore[reportUnknownMemberType]
 
     def _delete(self, file: File) -> None:
         try:
@@ -495,6 +504,7 @@ class FileManagerApp(App[None]):
         Binding("a", "add_source", "Add source"),
         Binding("i", "index_source", "(Re)index"),
         Binding("d", "show_duplicates", "Duplicates"),
+        Binding("x,delete", "delete_source", "Delete source"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -517,7 +527,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates"
+            panel.border_subtitle = "a add · i index · d duplicates · x delete"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(
@@ -620,6 +630,39 @@ class FileManagerApp(App[None]):
         self.refresh_sources()
         self._table().move_cursor(row=self._table().get_row_index(str(saved.id)))
         self.notify("Press i to index it.", title=f"Added {saved.name}")
+
+    # Deleting a source
+
+    def action_delete_source(self) -> None:
+        source = self._selected_source()
+        if source is None or source.id is None:
+            self.notify("Add or select a source first.", severity="warning")
+            return
+        if source.id in self._indexing:
+            self.notify(f"{source.name} is still being indexed, try again when it is done.", severity="warning")
+            return
+
+        def on_answer(confirmed: bool | None) -> None:
+            if confirmed:
+                self._delete_source(source)
+
+        dialog = ConfirmDeleteScreen(
+            title="Delete source",
+            message="This source will be removed from the index:",
+            subject=f"{source.name} ({plural(self._source_stats(source).file_count, 'indexed file')})\n{source.path}",
+            warning="The files on disk are kept. To get the source back, add and index it again.",
+        )
+        self.push_screen(dialog, on_answer)
+
+    def _delete_source(self, source: Source) -> None:
+        try:
+            delete_source(self._connection, source)
+        except DatabaseError as error:
+            self.notify(str(error), title=f"Could not delete {source.name}", severity="error")
+            return
+
+        self.refresh_sources()
+        self.notify("The files on disk were kept.", title=f"Deleted {source.name}")
 
     # (Re)indexing a source
 

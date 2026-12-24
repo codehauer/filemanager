@@ -79,6 +79,15 @@ def add_source(connection: Connection, source: Source) -> Source:
     connection.commit()
     return replace(source, id=cursor.lastrowid)
 
+def delete_source(connection: Connection, source: Source) -> None:
+    """Removes a source and all of its files from the index. The files on disk are kept."""
+    if source.id is None:
+        raise ValueError("Source does not have an id.")
+    # Both deletes belong together: either all of it is removed or nothing.
+    with connection:
+        connection.execute("DELETE FROM files WHERE source_id = ?", (source.id,))
+        connection.execute("DELETE FROM sources WHERE id = ?", (source.id,))
+
 def get_sources(connection: Connection) -> list[Source]:
     cursor = connection.cursor()
     cursor.execute("SELECT id, name, path FROM sources")
