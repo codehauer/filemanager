@@ -13,12 +13,13 @@ from textual.containers import Container, Horizontal, Vertical
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList, ProgressBar, Static, Tree
+from textual.widgets.option_list import Option
 from textual_fspicker import SelectDirectory
 
 from filemanager.crawler import index_files
 from filemanager.database import add_source, create_tables, delete_source, get_files, get_sources, has_text, search_files, set_source_ocr
 from filemanager.entities import File, SearchResult, Source
-from filemanager.tasks import find_file_duplicates, remove_file
+from filemanager.tasks import find_file_duplicates, remove_file, show_in_file_manager
 
 
 THEME = "tokyo-night"
@@ -423,7 +424,7 @@ class DuplicatesScreen(Screen[None]):
 
 
 class SearchScreen(Screen[None]):
-    """Searches the text content of the files within a source while typing."""
+    """Searches the text content of the files within a source while typing. Results can be shown in the file manager."""
 
     DEFAULT_CSS = """
     #query {
@@ -464,6 +465,7 @@ class SearchScreen(Screen[None]):
         self._connection = connection
         self._source = source
         self._search_timer: Timer | None = None
+        self._results: dict[str, File] = {}
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -497,7 +499,8 @@ class SearchScreen(Screen[None]):
 
         option_list = self.query_one("#results", OptionList)
         option_list.clear_options()
-        option_list.add_options([self._result_label(result) for result in results])
+        option_list.add_options([Option(self._result_label(result), id=str(result.file.id)) for result in results])
+        self._results = {str(result.file.id): result.file for result in results}
         option_list.display = bool(results)
 
         if not searchable:
@@ -511,7 +514,7 @@ class SearchScreen(Screen[None]):
         label.display = not results
 
         count = f"first {MAX_SEARCH_RESULTS} files" if len(results) == MAX_SEARCH_RESULTS else plural(len(results), "file")
-        self.query_one("#results-panel", Container).border_subtitle = f"{count} · best matches first" if results else ""
+        self.query_one("#results-panel", Container).border_subtitle = f"{count} · best matches first · enter show in file manager" if results else ""
 
     def _result_label(self, result: SearchResult) -> Text:
         path = Path(result.file.path)
@@ -527,10 +530,29 @@ class SearchScreen(Screen[None]):
         label.append("\n")
         return label
 
+    @on(Input.Submitted, "#query")
     def action_focus_results(self) -> None:
         option_list = self.query_one("#results", OptionList)
         if option_list.option_count > 0:
+            if option_list.highlighted is None:
+                option_list.highlighted = 0
             option_list.focus()
+
+    @on(OptionList.OptionSelected, "#results")
+    def _result_selected(self, event: OptionList.OptionSelected) -> None:
+        file = self._results.get(event.option_id or "")
+        if file is not None:
+            self._show_file(Path(file.path))
+
+    @work(thread=True)
+    def _show_file(self, path: Path) -> None:
+        """Runs in a background thread, because starting the file manager can take a moment."""
+        try:
+            show_in_file_manager(path)
+        except OSError as error:
+            self.app.call_from_thread(  # pyright: ignore[reportUnknownMemberType]
+                self.notify, str(error), title="Could not show file", severity="error", markup=False
+            )
 
     def action_back(self) -> None:
         self.dismiss(None)

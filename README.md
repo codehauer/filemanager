@@ -44,7 +44,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 2. Select the source in the table and press `i` to index it. The progress appears at the bottom of the screen.
 3. Press `d` to open the duplicates of the selected source.
 4. In the duplicates view, move to a file and press `x` (or `Del`) to delete it. Confirm with `y`.
-5. Press `s` to search the text of the files in the selected source.
+5. Press `s` to search the text of the files in the selected source. Press `Enter` on a result to show it in your file manager.
 
 ### Key bindings
 
@@ -71,7 +71,8 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 
 | Key | Action |
 | --- | --- |
-| `↓` | Move to the results |
+| `↓` / `Enter` | Move from the search bar to the results |
+| `Enter` / click | Show the selected file in the file manager |
 | `Esc` | Back to the sources |
 
 **Delete confirmation**

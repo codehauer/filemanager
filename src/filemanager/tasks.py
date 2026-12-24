@@ -1,6 +1,8 @@
 from itertools import groupby
 from sqlite3 import Connection
 from pathlib import Path
+import subprocess
+from urllib.parse import quote
 
 from filemanager.database import find_duplicates, delete_file
 from filemanager.entities import Source, File
@@ -25,3 +27,38 @@ def remove_file(connection: Connection, file: File):
     file_path = Path(file.path)
     file_path.unlink()
     delete_file(connection, file)
+
+def show_in_file_manager(path: Path) -> None:
+    """
+    Opens the desktop's file manager with the file selected, or just its folder if that is not supported.
+
+    Can take a few seconds, since it waits for the file manager to start. Raises an OSError if nothing could be opened.
+    """
+    if not path.exists():
+        raise FileNotFoundError(f"{path} does not exist anymore.")
+
+    # Commas have to be encoded too, because dbus-send separates array items with them.
+    uri = "file://" + quote(str(path.absolute()), safe="/")
+    command = [
+        "dbus-send", "--session", "--print-reply", "--reply-timeout=10000",
+        "--dest=org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1.ShowItems", f"array:string:{uri}", "string:",
+    ]
+    try:
+        # The output is discarded, since it would end up in the middle of the UI.
+        if subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return
+    except FileNotFoundError:
+        pass  # dbus-send is not installed
+
+    process = subprocess.Popen(
+        ["xdg-open", str(path.absolute().parent)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        exit_code = process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        return  # Some file managers keep xdg-open running until their window is closed.
+    if exit_code != 0:
+        raise OSError(f"Could not open a file manager for {path.parent}.")
