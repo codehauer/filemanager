@@ -131,6 +131,13 @@ def set_source_ocr(connection: Connection, source: Source, enabled: bool) -> Non
     with connection:
         connection.execute("UPDATE sources SET ocr_enabled = ? WHERE id = ?", (enabled, source.id))
 
+def reset_source(connection: Connection, source: Source) -> None:
+    """Removes all files of a source from the index, but keeps the source. The files on disk are kept."""
+    if source.id is None:
+        raise ValueError("Source does not have an id.")
+    with connection:
+        connection.execute("DELETE FROM files WHERE source_id = ?", (source.id,))
+
 def delete_source(connection: Connection, source: Source) -> None:
     """Removes a source and all of its files from the index. The files on disk are kept."""
     if source.id is None:

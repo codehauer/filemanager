@@ -57,6 +57,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 | `d` | Show duplicates in the selected source |
 | `s` / `/` | Search the text of the files in the selected source |
 | `o` | Turn OCR on or off for the selected source |
+| `r` | Reset the index of the selected source |
 | `x` / `Del` | Delete the selected source from the index |
 | `q` | Quit |
 
@@ -91,6 +92,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 - Files larger than **100 MiB** are skipped.
 - Re-indexing a source adds only files whose path is not in the index yet. It does not notice files that were changed, moved or deleted outside the app.
 - Duplicates are only searched **within one source**, not across sources.
+- Resetting a source removes all of its files from the index, but keeps the source and its settings. Indexing it again then picks up changed files and extracts all text from scratch.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
 - Deleting a file removes it from disk **and** from the index. This cannot be undone.
 

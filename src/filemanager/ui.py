@@ -17,7 +17,7 @@ from textual.widgets.option_list import Option
 from textual_fspicker import SelectDirectory
 
 from filemanager.crawler import index_files
-from filemanager.database import add_source, create_tables, delete_source, get_files, get_sources, has_text, search_files, set_source_ocr
+from filemanager.database import add_source, create_tables, delete_source, get_files, get_sources, has_text, reset_source, search_files, set_source_ocr
 from filemanager.entities import File, SearchResult, Source
 from filemanager.tasks import find_file_duplicates, remove_file, show_in_file_manager
 
@@ -257,12 +257,13 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
         Binding("y", "confirm", "Delete"),
     ]
 
-    def __init__(self, title: str, message: str, subject: str, warning: str) -> None:
+    def __init__(self, title: str, message: str, subject: str, warning: str, button: str = "Delete") -> None:
         super().__init__()
         self._title = title
         self._message = message
         self._subject = subject
         self._warning = warning
+        self._button = button
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog") as dialog:
@@ -272,7 +273,7 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
             yield Label(self._warning, id="warning")
             with Horizontal(id="buttons"):
                 yield Button("Cancel", variant="default", id="cancel")
-                yield Button("Delete", variant="error", id="delete")
+                yield Button(self._button, variant="error", id="delete")
 
     def on_mount(self) -> None:
         # Focus Cancel so pressing enter by accident does not delete anything.
@@ -651,6 +652,7 @@ class FileManagerApp(App[None]):
         Binding("d", "show_duplicates", "Duplicates"),
         Binding("s,slash", "search", "Search"),
         Binding("o", "toggle_ocr", "OCR on/off"),
+        Binding("r", "reset_source", "Reset index"),
         Binding("x,delete", "delete_source", "Delete source"),
         Binding("q", "quit", "Quit"),
     ]
@@ -674,7 +676,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates · s search · o OCR · x delete"
+            panel.border_subtitle = "a add · i index · d duplicates · s search · o OCR · r reset · x delete"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(
@@ -803,6 +805,44 @@ class FileManagerApp(App[None]):
             "Applies to newly indexed images. Files already in the index stay as they are.",
             title=f"OCR {'enabled' if enabled else 'disabled'} for {source.name}",
         )
+
+    # Resetting the index of a source
+
+    def action_reset_source(self) -> None:
+        source = self._selected_source()
+        if source is None or source.id is None:
+            self.notify("Add or select a source first.", severity="warning")
+            return
+        if source.id in self._indexing:
+            self.notify(f"{source.name} is still being indexed, try again when it is done.", severity="warning")
+            return
+        file_count = self._source_stats(source).file_count
+        if file_count == 0:
+            self.notify(f"{source.name} has no indexed files.", severity="warning")
+            return
+
+        def on_answer(confirmed: bool | None) -> None:
+            if confirmed:
+                self._reset_source(source)
+
+        dialog = ConfirmDeleteScreen(
+            title="Reset index",
+            message="All files of this source will be removed from the index:",
+            subject=f"{source.name} ({plural(file_count, 'indexed file')})\n{source.path}",
+            warning="The source and the files on disk are kept. Indexing it again can take a while.",
+            button="Reset",
+        )
+        self.push_screen(dialog, on_answer)
+
+    def _reset_source(self, source: Source) -> None:
+        try:
+            reset_source(self._connection, source)
+        except DatabaseError as error:
+            self.notify(str(error), title=f"Could not reset {source.name}", severity="error")
+            return
+
+        self.refresh_sources()
+        self.notify("Press i to index it again.", title=f"Reset {source.name}")
 
     # Deleting a source
 
