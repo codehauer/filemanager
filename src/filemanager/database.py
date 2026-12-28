@@ -119,6 +119,11 @@ def add_file(connection: Connection, file: File) -> File:
     return replace(file, id=cursor.lastrowid)
 
 
+def delete_files_by_path(connection: Connection, source_id: int, paths: list[str]) -> None:
+    """Removes the files with these paths from the index of a source. The files on disk are not touched."""
+    with connection:
+        connection.executemany("DELETE FROM files WHERE source_id = ? AND path = ?", [(source_id, path) for path in paths])
+
 def add_source(connection: Connection, source: Source) -> Source:
     cursor = connection.cursor()
     cursor.execute("INSERT INTO sources (name, path, ocr_enabled) VALUES (?, ?, ?)", (source.name, source.path, source.ocr_enabled))

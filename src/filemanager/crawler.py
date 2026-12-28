@@ -3,9 +3,10 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 import hashlib
 import os
+import stat
 from sqlite3 import Connection
 
-from filemanager.database import add_file, get_file_paths
+from filemanager.database import add_file, delete_files_by_path, get_file_paths
 from filemanager.entities import File, Source
 from filemanager.ocr import get_image_text, is_image
 from filemanager.pdf import get_pdf_text, is_pdf
@@ -64,16 +65,39 @@ def read_files(paths: list[Path], source: Source) -> Iterator[File]:
         # Runs on errors too, so files that were queued but not started are not read for nothing.
         executor.shutdown(wait=True, cancel_futures=True)
 
+def is_missing(path: str) -> bool:
+    """Whether there is no file at this path anymore. False if that cannot be determined, for example without permission."""
+    try:
+        return not stat.S_ISREG(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+
 def index_files(connection: Connection, source: Source, on_progress: ProgressCallback | None = None) -> None:
+    """
+    Adds new files of a source to the index and removes the ones that no longer exist on disk.
+
+    Raises if the source folder does not exist, so an unplugged drive does not empty the index.
+    """
     if source.id is None:
         raise ValueError("source must be saved with add_source before indexing")
 
     # Collect the files first so the total is known and progress can be reported.
     source_path = Path(source.path)
+    if not source_path.is_dir():
+        raise FileNotFoundError(f"The folder {source_path} does not exist or is not available.")
     paths = [path for path in source_path.rglob("*") if path.is_file() and path.stat().st_size <= MAX_FILE_SIZE ]
     total = len(paths)
 
     indexed_paths = get_file_paths(connection, source.id)
+
+    # Not being listed is not enough to remove a file: folders that cannot be read are skipped silently
+    # while listing, and indexed files may have grown beyond the size limit.
+    listed_paths = {str(path) for path in paths}
+    missing_paths = [path for path in indexed_paths - listed_paths if is_missing(path)]
+    delete_files_by_path(connection, source.id, missing_paths)
+
     new_paths = [path for path in paths if str(path) not in indexed_paths]
     done = total - len(new_paths)
     if on_progress is not None:

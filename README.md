@@ -91,7 +91,8 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 - Text is also extracted from PDFs, regardless of the OCR setting. Scanned PDFs without a text layer are stored without text.
 - The search uses SQLite's [FTS5](https://www.sqlite.org/fts5.html). A file has to contain all searched words. Words also match longer words that start with them (`rech` finds `Rechnung`), but not ones that only contain them. Case and accents are ignored, and `"quoted phrases"` have to match exactly. The best 100 matches are shown.
 - Files larger than **100 MiB** are skipped.
-- Re-indexing a source adds only files whose path is not in the index yet. It does not notice files that were changed, moved or deleted outside the app.
+- Re-indexing a source adds files whose path is not in the index yet and removes files that no longer exist on disk. Moved or renamed files are removed under their old path and added under the new one. Files whose content was changed outside the app are not noticed.
+- If the source folder itself is missing, for example because a drive is not connected, indexing fails and the index is kept.
 - Duplicates are only searched **within one source**, not across sources.
 - Resetting a source removes all of its files from the index, but keeps the source and its settings. Indexing it again then picks up changed files and extracts all text from scratch.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
