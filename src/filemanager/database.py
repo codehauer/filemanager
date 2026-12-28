@@ -81,10 +81,11 @@ def add_missing_column(connection: Connection, table: str, column: str, definiti
     if column not in columns:
         cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
-def file_exists(connection: Connection, source_id: int, path: str) -> bool:
-    cursor = connection.cursor()
-    cursor.execute("SELECT 1 FROM files WHERE source_id = ? AND path = ?", (source_id, path))
-    return cursor.fetchone() is not None
+def get_file_paths(connection: Connection, source_id: int) -> set[str]:
+    """Returns the paths of all indexed files of a source."""
+    cursor = connection.execute("SELECT path FROM files WHERE source_id = ?", (source_id,))
+    rows: list[tuple[str]] = cursor.fetchall()
+    return {path for (path,) in rows}
 
 def get_files_with_duplicates(connection: Connection, source_id: int) -> list[File]:
     """

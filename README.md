@@ -86,6 +86,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 ## How it works
 
 - Indexing walks the source folder recursively and stores each file's path, size and SHA-256 hash.
+- Files are hashed in parallel on all CPU cores. Reading text from images and PDFs still happens one file at a time.
 - Images (BMP, JPEG, PNG, TIFF, WebP) are also searched for text, unless OCR is turned off for the source. Changing the setting only affects images indexed afterwards. The OCR models are downloaded the first time an image is indexed. Large photos can take many seconds each.
 - Text is also extracted from PDFs, regardless of the OCR setting. Scanned PDFs without a text layer are stored without text.
 - The search uses SQLite's [FTS5](https://www.sqlite.org/fts5.html). A file has to contain all searched words. Words also match longer words that start with them (`rech` finds `Rechnung`), but not ones that only contain them. Case and accents are ignored, and `"quoted phrases"` have to match exactly. The best 100 matches are shown.
