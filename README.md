@@ -1,11 +1,12 @@
 # filemanager
 
-A terminal app for finding and cleaning up duplicate files. You register folders as **sources**, index them, and the app shows which files exist more than once and how much space they waste. You can then delete the extra copies one by one, without leaving the terminal.
+A terminal and web app for finding and cleaning up duplicate files. You register folders as **sources**, index them, and the app shows which files exist more than once and how much space they waste. You can then delete the extra copies one by one, without leaving the app.
 
-Built with [Textual](https://textual.textualize.io/).
+The terminal app is built with [Textual](https://textual.textualize.io/), the web app with [FastAPI](https://fastapi.tiangolo.com/), [React](https://react.dev/), [TanStack](https://tanstack.com/) and [Astryx](https://astryx.atmeta.com/).
 
 ## Features
 
+- **Two interfaces**: a terminal app for the keyboard and a web app for the mouse, with the same features and the same index.
 - **Sources**: register any folder under a name. Type the path or pick it in a folder browser.
 - **Background indexing**: files are hashed in a background thread with a live progress bar, so the UI keeps responding. Several sources can be indexed at once.
 - **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file. Can be turned off per source.
@@ -25,6 +26,7 @@ Built with [Textual](https://textual.textualize.io/).
 - Python 3.13 or newer
 - [uv](https://docs.astral.sh/uv/)
 - [HandBrakeCLI](https://handbrake.fr/downloads2.php), only for converting DVDs
+- [Node.js](https://nodejs.org/) 24 or newer, only for building the web app
 
 ## Getting started
 
@@ -35,16 +37,38 @@ uv run filemanager
 
 `uv run python -m filemanager.ui` works as well.
 
-To install the `filemanager` command for your user, so you can start it from anywhere:
+### Web app
+
+Build the pages once, and again after changing something in `web/`:
+
+```sh
+npm --prefix web install
+npm --prefix web run build
+```
+
+Then start the server, which opens the app in your browser:
+
+```sh
+uv run filemanager-web
+```
+
+Use `--port` to change the port (default: 8765) and `--no-browser` to only start the server. `Ctrl+C` quits it. Indexing and converting continue when the browser is closed, but not when the server is quit.
+
+The server can only be reached from your own computer, and requests from other websites are refused. There is no login, so other users who are logged in on the same computer can use it too while it is running.
+
+### Installing
+
+To install the `filemanager` and `filemanager-web` commands for your user, so you can start them from anywhere, build the web app first and then run:
 
 ```sh
 uv tool install .
-filemanager
 ```
 
 The index is stored in a SQLite file called `database.db` in the **current working directory**. It is created on first start. If you start the app from a different directory, you get a different (empty) index.
 
 ## Usage
+
+These steps are for the terminal app. In the web app, all actions are buttons: choose a source on the left, then use its tabs and the `⋯` menu.
 
 1. Press `a` to add a source. Give it a name, choose the folder to index and whether to read text in its images (OCR).
 2. Select the source in the table and press `i` to index it. The progress appears at the bottom of the screen.
@@ -61,11 +85,13 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 1. Install the [ntfy app](https://ntfy.sh) on your phone and subscribe to a topic.
 2. Press `,` in filemanager and enter the same topic. To use your own ntfy server instead of `https://ntfy.sh`, change the server URL too.
 
-When indexing finishes, the notification tells you the source, how many files were indexed and their size, how long it took and how many duplicates the source has. If files were removed from the index because they no longer exist on disk, it mentions them too. Nothing is sent when indexing fails.
+When indexing finishes, the notification tells you the source, how many files were indexed and their size, how long it took and how many duplicates the source has. If files were removed from the index because they no longer exist on disk or are in the trash, it mentions them too. Nothing is sent when indexing fails.
 
 On public servers like `ntfy.sh`, anyone who knows the topic can read its notifications, including the names of your sources. Choose a topic that is hard to guess. Servers that require a login are not supported. Leave the topic empty to turn notifications off.
 
 ### Key bindings
+
+These are for the terminal app.
 
 **Sources (main screen)**
 
@@ -142,6 +168,7 @@ On public servers like `ntfy.sh`, anyone who knows the topic can read its notifi
 - The search uses SQLite's [FTS5](https://www.sqlite.org/fts5.html). A file has to contain all searched words. Words also match longer words that start with them (`rech` finds `Rechnung`), but not ones that only contain them. Case and accents are ignored, and `"quoted phrases"` have to match exactly. The best 100 matches are shown.
 - Files larger than **100 MiB** are skipped. They are missing from the statistics too, which mostly affects videos.
 - The statistics tell file types apart by extension only. Unknown extensions and files without one are listed as *Other*.
+- Trash folders of drives, like `.Trash-1000`, are left out when indexing and when searching for DVDs. Files from them that are already in the index are removed the next time the source is indexed.
 - Re-indexing a source adds files whose path is not in the index yet and removes files that no longer exist on disk. Moved or renamed files are removed under their old path and added under the new one. Files whose content was changed outside the app are not noticed.
 - If the source folder itself is missing, for example because a drive is not connected, indexing fails and the index is kept.
 - The duplicates view (`d`) searches **within one source**, comparing (`c`) searches **across two sources**. Comparing lists only files that exist in both, with all of their copies. Sources whose folders overlap cannot be compared, because they share the same files on disk.
@@ -185,7 +212,20 @@ src/filemanager/
 ├── formatting.py     # Formats sizes, counts and durations
 ├── search.py         # Parses search input, builds text snippets
 ├── tasks.py          # Finds duplicate groups within and across sources, deletes files
-└── ui.py             # Textual app: screens, dialogs, widgets
+├── ui.py             # Textual app: screens, dialogs, widgets
+├── web.py            # Server and API of the web app
+├── jobs.py           # Background work of the web app
+└── webui/            # The built pages, created from web/
+
+web/src/
+├── api.ts            # Calls the API, types of its answers
+├── router.tsx        # Addresses of the pages
+├── App.tsx           # Navigation and frame around all pages
+├── ActivityPanel.tsx # Progress and messages of background work
+├── dialogs.tsx       # Adding a source, choosing a folder, settings
+├── sourceActions.tsx # Indexing, OCR, resetting and deleting a source
+├── components.tsx    # Small parts that several pages share
+└── pages/            # One file for each page
 ```
 
 ## Development
@@ -194,4 +234,7 @@ Type checking uses pyright in strict mode:
 
 ```sh
 uv run pyright
+npm --prefix web run typecheck
 ```
+
+To see changes to the web app right away, start `uv run filemanager-web --no-browser` and `npm --prefix web run dev` side by side, and open the address that the second one prints. The Python server has to be restarted after changes to it.

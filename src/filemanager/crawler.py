@@ -3,6 +3,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 import hashlib
 import os
+import re
 import stat
 from sqlite3 import Connection
 
@@ -83,9 +84,27 @@ def remove_missing_files(connection: Connection, folder: str) -> None:
     for source_id, paths in missing.items():
         delete_files_by_path(connection, source_id, paths)
 
+def is_trash_folder(name: str) -> bool:
+    """Whether a folder is the trash of a drive, which is called .Trash-1000 for the user with the id 1000."""
+    return re.fullmatch(r"\.Trash-\d+", name) is not None
+
+def is_in_trash(path: str, source_path: Path) -> bool:
+    """Whether a file is in a trash folder within the source."""
+    return any(is_trash_folder(name) for name in Path(path).relative_to(source_path).parts[:-1])
+
+def list_files(source_path: Path) -> Iterator[Path]:
+    """Lists all files below a folder, except for the ones in the trash. Linked folders are not followed."""
+    for folder, folder_names, file_names in source_path.walk():
+        # walk only continues with the folders that are left in this list.
+        folder_names[:] = [name for name in folder_names if not is_trash_folder(name)]
+        for name in file_names:
+            path = folder / name
+            if path.is_file():
+                yield path
+
 def index_files(connection: Connection, source: Source, on_progress: ProgressCallback | None = None) -> IndexResult:
     """
-    Adds new files of a source to the index and removes the ones that no longer exist on disk.
+    Adds new files of a source to the index and removes the ones that no longer exist on disk or are in the trash.
 
     Raises if the source folder does not exist, so an unplugged drive does not empty the index.
     """
@@ -96,7 +115,7 @@ def index_files(connection: Connection, source: Source, on_progress: ProgressCal
     source_path = Path(source.path)
     if not source_path.is_dir():
         raise FileNotFoundError(f"The folder {source_path} does not exist or is not available.")
-    paths = [path for path in source_path.rglob("*") if path.is_file() and path.stat().st_size <= MAX_FILE_SIZE ]
+    paths = [path for path in list_files(source_path) if path.stat().st_size <= MAX_FILE_SIZE]
     total = len(paths)
 
     indexed_paths = get_file_paths(connection, source.id)
@@ -104,8 +123,8 @@ def index_files(connection: Connection, source: Source, on_progress: ProgressCal
     # Not being listed is not enough to remove a file: folders that cannot be read are skipped silently
     # while listing, and indexed files may have grown beyond the size limit.
     listed_paths = {str(path) for path in paths}
-    missing_paths = [path for path in indexed_paths - listed_paths if is_missing(path)]
-    delete_files_by_path(connection, source.id, missing_paths)
+    removed_paths = [path for path in indexed_paths - listed_paths if is_in_trash(path, source_path) or is_missing(path)]
+    delete_files_by_path(connection, source.id, removed_paths)
 
     new_paths = [path for path in paths if str(path) not in indexed_paths]
     done = total - len(new_paths)
@@ -114,7 +133,7 @@ def index_files(connection: Connection, source: Source, on_progress: ProgressCal
 
     # The workers only read files. All database writes happen here, because a sqlite3 connection
     # can only be used in the thread that created it.
-    result = IndexResult(added_files=0, added_bytes=0, removed_files=len(missing_paths))
+    result = IndexResult(added_files=0, added_bytes=0, removed_files=len(removed_paths))
     with connection:
         for file in read_files(new_paths, source):
             add_file(connection, file)
