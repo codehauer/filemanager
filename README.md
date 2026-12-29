@@ -15,6 +15,7 @@ Built with [Textual](https://textual.textualize.io/).
 - **Cross source deduplication**: compare two sources to find files that exist in both, and delete the copies you do not need.
 - **Statistics**: see how many pictures, videos, PDFs, text documents and other file types a source has, and how much space they take.
 - **Development folder cleanup**: find folders like `.venv`, `node_modules` and `.git` in a source and delete them all at once.
+- **DVD conversion**: convert DVD rips (folders with a `VIDEO_TS` folder) to mp4 files and delete the originals.
 - **Phone notifications**: get a push notification through [ntfy](https://ntfy.sh) when indexing finishes.
 - **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed. A bar compares the size now with the size without duplicates.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
@@ -23,6 +24,7 @@ Built with [Textual](https://textual.textualize.io/).
 
 - Python 3.13 or newer
 - [uv](https://docs.astral.sh/uv/)
+- [HandBrakeCLI](https://handbrake.fr/downloads2.php), only for converting DVDs
 
 ## Getting started
 
@@ -52,6 +54,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 6. Press `s` to search the text of the files in the selected source. Press `Enter` on a result to show it in your file manager.
 7. Press `t` to see how many files of each type the selected source has.
 8. Press `f` to find the development folders in the selected source. All of them are selected at first; deselect the ones to keep, then press `x` to delete the rest.
+9. Press `v` to find the DVDs in the selected source. Deselect the ones to keep as they are, then press `c` to convert the rest. The progress appears at the bottom of the main screen. Press `v` again to stop.
 
 ### Phone notifications
 
@@ -75,6 +78,7 @@ On public servers like `ntfy.sh`, anyone who knows the topic can read its notifi
 | `t` | Show the file types in the selected source |
 | `s` / `/` | Search the text of the files in the selected source |
 | `f` | Find and delete development folders in the selected source |
+| `v` | Convert the DVDs in the selected source, or stop converting |
 | `o` | Turn OCR on or off for the selected source |
 | `r` | Reset the index of the selected source |
 | `x` / `Del` | Delete the selected source from the index |
@@ -102,6 +106,16 @@ On public servers like `ntfy.sh`, anyone who knows the topic can read its notifi
 | `t` | Select or deselect all folders of the same type |
 | `a` | Select or deselect all folders |
 | `x` / `Del` | Delete the selected folders |
+| `Esc` | Back to the sources |
+
+**DVDs**
+
+| Key | Action |
+| --- | --- |
+| `Space` / `Enter` | Select or deselect the DVD |
+| `a` | Select or deselect all DVDs |
+| `t` | Switch between converting only the main title and all titles of the DVD |
+| `c` | Convert the selected DVDs |
 | `Esc` | Back to the sources |
 
 **Search**
@@ -136,9 +150,15 @@ On public servers like `ntfy.sh`, anyone who knows the topic can read its notifi
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
 - Development folders are searched on disk, so the source does not have to be indexed. These are found:
   - by name: `.git`, `.venv`, `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`, `.next`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.turbo`
-  - only if they belong to a project: `venv` and `env` with a `pyvenv.cfg`, `target` next to a `Cargo.toml` or `pom.xml`, `.gradle` next to a Gradle build file
+  - only if they belong to a project: `venv` and `env` with a `pyvenv.cfg`, `target` next to a `Cargo.toml` or `pom.xml`, `.gradle` next to a Gradle build file, `packages` (Visual Studio / C#) if every folder in it is a NuGet package with its `.nupkg` file
 - Other hidden folders are not searched for development folders, because installed programs like `~/.nvm` keep their own there. Symbolic links and the environment filemanager itself runs in are left out too.
 - Deleting development folders removes them from disk **and** their files from the index of all sources. This cannot be undone. Most of them can be created again by their tools, but deleting `.git` loses the history of the repository, including commits that were never pushed.
+- DVDs are converted one at a time with HandBrake, to H.264 video at quality 20. All audio tracks, subtitles and chapters are kept. AC3, AAC and MP3 audio is copied, other formats are converted to AAC. Not all players show the subtitles, since they are stored as pictures.
+- Only the longest title of a DVD is converted, unless you switch it to all titles. The others, like extras, are lost when the folder is deleted. Titles shorter than 10 seconds are always ignored.
+- `Film/VIDEO_TS` becomes `Film.mp4` next to the `Film` folder, which is deleted. If `Film` contains other files too, or is the source folder itself, it is kept with the mp4 inside, and only the DVD files are deleted. With several titles, the files are called `Film - Title 1.mp4` and so on. Existing files are never overwritten.
+- A DVD is only deleted after its mp4 files were checked to have the full length and all audio tracks. If anything fails, or converting is stopped, the DVD is kept.
+- Copy protected DVDs cannot be converted. DVDs with titles that cannot be read are not selected at first, because their film could be missing.
+- A source cannot be indexed while its DVDs are being converted. The new mp4 files are added to the index the next time it is indexed, unless they are larger than 100 MiB.
 - Deleting a file removes it from disk **and** from the index. This cannot be undone.
 
 The database has three tables, plus the search index `files_fts`, which triggers keep in sync with `files`:
@@ -157,6 +177,7 @@ src/filemanager/
 ├── database.py       # SQLite schema and queries
 ├── crawler.py        # Walks a source, hashes its files and reads text from images and PDFs
 ├── devfolders.py     # Finds and deletes development folders like node_modules
+├── dvd.py            # Finds DVD folders and converts them to mp4 with HandBrake
 ├── ocr.py            # Reads text from images with PaddleOCR
 ├── pdf.py            # Extracts text from PDFs with pypdfium2
 ├── notifications.py  # Sends phone notifications with ntfy

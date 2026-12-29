@@ -1,4 +1,5 @@
 from collections import Counter
+from collections.abc import Callable
 from contextlib import closing
 import time
 from dataclasses import dataclass
@@ -23,8 +24,9 @@ from textual_fspicker import SelectDirectory
 from filemanager.crawler import MAX_FILE_SIZE, index_files
 from filemanager.database import add_source, create_tables, delete_source, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
 from filemanager.devfolders import GIT_FOLDER, delete_dev_folder, find_dev_folders
-from filemanager.entities import DEFAULT_NTFY_SERVER, DevFolder, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
-from filemanager.formatting import format_size, plural
+from filemanager.dvd import DvdConverter, find_dvd_folders, is_handbrake_installed, read_dvd
+from filemanager.entities import DEFAULT_NTFY_SERVER, DevFolder, Dvd, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
+from filemanager.formatting import format_duration, format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
 from filemanager.tasks import find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, has_other_copy, remove_file, show_in_file_manager, sources_overlap, summarize_indexing
 
@@ -946,6 +948,218 @@ class DevFoldersScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
+class DvdScreen(ModalScreen[list[Dvd] | None]):
+    """
+    Lists the DVD folders of a source. Returns the ones to convert, or None when cancelled.
+
+    Covers the whole screen, but is modal so that the app's keys do not work while it is open.
+    """
+
+    DEFAULT_CSS = """
+    DvdScreen {
+        background: $background;
+    }
+
+    DvdScreen #stats {
+        height: auto;
+        margin: 1 1 0 1;
+    }
+
+    #dvds-panel {
+        height: 1fr;
+        margin: 1 2;
+        border: round $primary;
+        border-title-color: $accent;
+        border-title-style: bold;
+        border-subtitle-color: $text-muted;
+    }
+
+    #dvds {
+        height: 1fr;
+        border: none;
+        background: transparent;
+    }
+
+    #dvds-message {
+        width: 1fr;
+        height: 1fr;
+        content-align: center middle;
+        text-align: center;
+        color: $text-muted;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "back", "Back"),
+        Binding("a", "toggle_all", "All / none"),
+        Binding("t", "toggle_titles", "Main title / all titles"),
+        Binding("c", "convert", "Convert selected"),
+    ]
+
+    def __init__(self, source: Source) -> None:
+        super().__init__()
+        self._source = source
+        self._dvds: list[Dvd] = []
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        with Horizontal(id="stats"):
+            yield StatCard("DVDs selected", id="stat-dvds")
+            yield StatCard("Playing time", id="stat-duration")
+            yield StatCard("Size", id="stat-size")
+        with Container(id="dvds-panel") as panel:
+            panel.border_title = Text(f"◉ DVDs in {self._source.name}")
+            panel.border_subtitle = "space select · a all · t main title or all titles · c convert selected"
+            yield SelectionList[int](id="dvds")
+            yield Static(id="dvds-message", markup=False)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.sub_title = f"DVDs in {self._source.name}"
+        self._show_message("Searching for DVDs…")
+        self._find_dvds()
+
+    def _list(self) -> SelectionList[int]:
+        return cast(SelectionList[int], self.query_one("#dvds", SelectionList))
+
+    def _show_message(self, message: str) -> None:
+        """Shows a message instead of the list."""
+        self._list().display = False
+        label = self.query_one("#dvds-message", Static)
+        label.update(message)
+        label.display = True
+
+    # Searching
+
+    @work(thread=True)
+    def _find_dvds(self) -> None:
+        worker = cast(Worker[None], get_current_worker())
+        dvds: list[Dvd] = []
+        error: OSError | None = None
+        try:
+            folders = find_dvd_folders(self._source)
+            for number, folder in enumerate(folders, start=1):
+                if worker.is_cancelled:
+                    return
+                self.app.call_from_thread(  # pyright: ignore[reportUnknownMemberType]
+                    self._show_message, f"Reading DVD {number:,} of {len(folders):,}…\n\n{folder}"
+                )
+                dvds.append(read_dvd(folder))
+        except OSError as caught:
+            error = caught
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._dvds_found, dvds, error)  # pyright: ignore[reportUnknownMemberType]
+
+    def _dvds_found(self, dvds: list[Dvd], error: OSError | None) -> None:
+        if error is not None:
+            self.notify(str(error), title="Could not search for DVDs", severity="error", markup=False)
+            self.dismiss(None)
+            return
+        if not dvds:
+            self._show_message("No folders with a VIDEO_TS folder found.")
+            return
+
+        self._dvds = dvds
+        # DVDs with unreadable titles could be missing their film, so they have to be selected on purpose.
+        self._show_dvds({index for index, dvd in enumerate(dvds) if dvd.error is None and not dvd.unreadable_titles}, 0)
+        self.query_one("#dvds-message", Static).display = False
+        self._list().display = True
+        self._list().focus()
+
+    def _show_dvds(self, selected: set[int], highlighted: int) -> None:
+        dvd_list = self._list()
+        dvd_list.clear_options()
+        dvd_list.add_options([
+            Selection(self._dvd_label(dvd), index, index in selected, disabled=dvd.error is not None)
+            for index, dvd in enumerate(self._dvds)
+        ])
+        dvd_list.highlighted = highlighted
+        self._update_stats()
+
+    def _dvd_label(self, dvd: Dvd) -> Text:
+        path = Path(dvd.path)
+        shown = path.relative_to(self._source.path)
+        folder = "" if str(shown.parent) == "." else f"{shown.parent}/"
+        label = Text.assemble((folder, "dim"), (path.name, "bold"), f"  {format_size(dvd.size_bytes)}")
+        if dvd.error is not None:
+            label.append(f"  ✖ {dvd.error}", "italic")
+            return label
+
+        label.append(f"  {format_duration(sum(title.seconds for title in dvd.chosen_titles))}")
+        left_out = len(dvd.titles) - len(dvd.chosen_titles)
+        if left_out:
+            label.append(f"  main title, without {plural(left_out, 'shorter title')}", "dim")
+        elif len(dvd.titles) > 1:
+            label.append(f"  all {len(dvd.titles)} titles", "bold")
+        if dvd.unreadable_titles:
+            label.append(f"  ⚠ {plural(dvd.unreadable_titles, 'unreadable title')}", "bold")
+        return label
+
+    # Selecting
+
+    def _selected(self) -> list[Dvd]:
+        return [self._dvds[index] for index in sorted(self._list().selected)]
+
+    @on(SelectionList.SelectedChanged, "#dvds")
+    def _update_stats(self) -> None:
+        selected = self._selected()
+        seconds = sum(title.seconds for dvd in selected for title in dvd.chosen_titles)
+        self.query_one("#stat-dvds", StatCard).set_value(f"{len(selected):,} of {len(self._dvds):,}")
+        self.query_one("#stat-duration", StatCard).set_value(format_duration(seconds) if seconds else "–")
+        self.query_one("#stat-size", StatCard).set_value(format_size(sum(dvd.size_bytes for dvd in selected)))
+
+    def action_toggle_all(self) -> None:
+        dvd_list = self._list()
+        indexes = {index for index, dvd in enumerate(self._dvds) if dvd.error is None}
+        change = dvd_list.deselect if indexes <= set(dvd_list.selected) else dvd_list.select
+        for index in indexes:
+            change(index)
+
+    def action_toggle_titles(self) -> None:
+        highlighted = self._list().highlighted
+        if highlighted is None:
+            return
+        dvd = self._dvds[highlighted]
+        if len(dvd.titles) < 2:
+            self.notify("This DVD has only one title.", severity="warning")
+            return
+        dvd.all_titles = not dvd.all_titles
+        self._show_dvds(set(self._list().selected), highlighted)
+
+    # Converting
+
+    def action_convert(self) -> None:
+        if not self._dvds:
+            return
+        selected = self._selected()
+        if not selected:
+            self.notify("Select at least one DVD to convert.", severity="warning")
+            return
+
+        def on_answer(confirmed: bool | None) -> None:
+            if confirmed:
+                self.dismiss(selected)
+
+        left_out = sum(len(dvd.titles) - len(dvd.chosen_titles) for dvd in selected)
+        unreadable = sum(dvd.unreadable_titles for dvd in selected)
+        warning = "Each folder is only deleted after its mp4 was checked to be complete. This cannot be undone."
+        if left_out:
+            warning += f"\n\n{plural(left_out, 'shorter title')} (extras, trailers or episodes) will be lost. Press t on a DVD to keep all of its titles."
+        if unreadable:
+            warning += f"\n\n⚠ {plural(unreadable, 'title')} could not be read and will be lost."
+        dialog = ConfirmDeleteScreen(
+            title="Convert DVDs and delete the originals",
+            message="These DVDs will be converted to mp4 and then deleted from disk:",
+            subject=f"{plural(len(selected), 'DVD')}, {format_size(sum(dvd.size_bytes for dvd in selected))} in {self._source.path}",
+            warning=warning,
+            button="Convert",
+        )
+        self.app.push_screen(dialog, on_answer)  # pyright: ignore[reportUnknownMemberType]
+
+    def action_back(self) -> None:
+        self.dismiss(None)
+
+
 class SearchScreen(Screen[None]):
     """Searches the text content of the files within a source while typing. Results can be shown in the file manager."""
 
@@ -1150,6 +1364,35 @@ class FileManagerApp(App[None]):
         background: transparent;
     }
 
+    #dvd-panel {
+        height: auto;
+        margin: 0 2 1 2;
+        padding: 0 1;
+        border: round $warning;
+        border-title-color: $warning;
+        border-title-style: bold;
+        border-subtitle-color: $text-muted;
+    }
+
+    #dvd-panel Horizontal {
+        height: 1;
+    }
+
+    #dvd-name {
+        width: 1fr;
+        text-style: bold;
+    }
+
+    #dvd-progress {
+        width: 44;
+    }
+
+    #dvd-eta {
+        width: 20;
+        color: $text-muted;
+        text-align: right;
+    }
+
     #progress-panel {
         height: auto;
         margin: 0 2 1 2;
@@ -1176,6 +1419,7 @@ class FileManagerApp(App[None]):
         Binding("t", "show_statistics", "Statistics"),
         Binding("s,slash", "search", "Search"),
         Binding("f", "show_dev_folders", "Dev folders"),
+        Binding("v", "convert_dvds", "Convert DVDs"),
         Binding("o", "toggle_ocr", "OCR on/off"),
         Binding("r", "reset_source", "Reset index"),
         Binding("x,delete", "delete_source", "Delete source"),
@@ -1192,6 +1436,8 @@ class FileManagerApp(App[None]):
         # once the files have been listed.
         self._indexing: dict[int, tuple[int, int] | None] = {}
         self._stats: dict[int, SourceStats] = {}
+        self._converter: DvdConverter | None = None
+        self._converter_timer: Timer | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -1202,7 +1448,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates · c compare · t statistics · s search · f dev folders · o OCR · r reset · x delete · , settings"
+            panel.border_subtitle = "a add · i index · d duplicates · c compare · t statistics · s search · f dev folders · v DVDs · o OCR · r reset · x delete · , settings"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(
@@ -1216,6 +1462,14 @@ class FileManagerApp(App[None]):
         with Vertical(id="progress-panel") as progress:
             progress.border_title = "⟳ Indexing"
             progress.display = False
+        with Vertical(id="dvd-panel") as dvd_panel:
+            dvd_panel.border_title = "◉ Converting DVDs"
+            dvd_panel.border_subtitle = "v stop"
+            dvd_panel.display = False
+            with Horizontal():
+                yield Label("", id="dvd-name", markup=False)
+                yield ProgressBar(total=1, show_eta=False, id="dvd-progress")
+                yield Label("", id="dvd-eta")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -1229,6 +1483,8 @@ class FileManagerApp(App[None]):
         self.refresh_sources()
 
     def on_unmount(self) -> None:
+        if self._converter is not None:
+            self._converter.stop()
         self._connection.close()
 
     # Loading and displaying sources
@@ -1433,6 +1689,9 @@ class FileManagerApp(App[None]):
         if source.id in self._indexing:
             self.notify(f"{source.name} is already being indexed.", severity="warning")
             return
+        if self._converter is not None and sources_overlap(source, self._converter.source):
+            self.notify("DVDs in this folder are being converted, try again when they are done.", severity="warning")
+            return
 
         self._indexing[source.id] = None
         self._table().update_cell(str(source.id), "files", self._file_count_cell(source))
@@ -1556,6 +1815,101 @@ class FileManagerApp(App[None]):
 
         # Refresh the file counts once the screen is closed, since files may have been deleted there.
         self.push_screen(DevFoldersScreen(self._database_path, source), lambda _: self.refresh_sources())
+
+    # Converting DVDs
+
+    def action_convert_dvds(self) -> None:
+        if self._converter is not None:
+            self._ask_to_stop_converting("Stop converting", self._converter.stop)
+            return
+        source = self._selected_source()
+        if source is None or source.id is None:
+            self.notify("Add or select a source first.", severity="warning")
+            return
+        if not is_handbrake_installed():
+            self.notify("Install HandBrakeCLI to convert DVDs.", title="HandBrake not found", severity="error")
+            return
+
+        def on_chosen(dvds: list[Dvd] | None) -> None:
+            if dvds:
+                self._start_converting(source, dvds)
+
+        self.push_screen(DvdScreen(source), on_chosen)
+
+    def _start_converting(self, source: Source, dvds: list[Dvd]) -> None:
+        # Indexing fails when files disappear, so sources that share files with this one must not be indexed meanwhile.
+        for other in self.load_sources():
+            if other.id in self._indexing and sources_overlap(source, other):
+                self.notify(f"{other.name} is still being indexed, try again when it is done.", severity="warning")
+                return
+        self._converter = DvdConverter(self._database_path, source, dvds)
+        self._show_conversion()
+        self.query_one("#dvd-panel", Vertical).display = True
+        self._run_converter(self._converter)
+        self._converter_timer = self.set_interval(0.5, self._show_conversion)
+
+    @work(thread=True)
+    def _run_converter(self, converter: DvdConverter) -> None:
+        # Does not touch the UI, which reads the progress with a timer instead. So quitting never has to wait for it.
+        converter.run()
+
+    def _show_conversion(self) -> None:
+        converter = self._converter
+        if converter is None:
+            return
+        if converter.is_done:
+            self._conversion_finished(converter)
+            return
+        dvd = converter.dvds[converter.current]
+        self.query_one("#dvd-name", Label).update(f"{converter.current + 1} of {len(converter.dvds)}  {Path(dvd.path).name}")
+        self.query_one("#dvd-progress", ProgressBar).update(total=1, progress=converter.progress)
+        eta = converter.eta_seconds
+        self.query_one("#dvd-eta", Label).update("" if eta is None else f"{format_duration(eta)} left")
+
+    def _conversion_finished(self, converter: DvdConverter) -> None:
+        self._converter = None
+        if self._converter_timer is not None:
+            self._converter_timer.stop()
+        self.query_one("#dvd-panel", Vertical).display = False
+        self.refresh_sources()
+
+        # Converting can take hours, so these stay visible until they are clicked.
+        timeout = 7 * 24 * 60 * 60
+        if converter.converted:
+            old_bytes = sum(dvd.size_bytes for dvd in converter.converted)
+            self.notify(
+                f"{format_size(old_bytes)} → {format_size(converter.new_bytes)}",
+                title=f"Converted {plural(len(converter.converted), 'DVD')}",
+                timeout=timeout,
+            )
+        if converter.errors:
+            self.notify(
+                "\n".join(converter.errors),
+                title=f"{plural(len(converter.errors), 'DVD')} had problems",
+                severity="error", timeout=timeout, markup=False,
+            )
+        if converter.was_stopped:
+            self.notify("DVDs that were not finished were kept.", title="Converting stopped")
+
+    def _ask_to_stop_converting(self, title: str, on_confirmed: Callable[[], None]) -> None:
+        def on_answer(confirmed: bool | None) -> None:
+            if confirmed:
+                on_confirmed()
+
+        dialog = ConfirmDeleteScreen(
+            title=title,
+            message="DVDs are still being converted.",
+            subject="The progress of the current DVD will be lost.",
+            warning="Its folder is kept, and so are the DVDs that were not started yet.",
+            button="Stop",
+        )
+        self.push_screen(dialog, on_answer)
+
+    async def action_quit(self) -> None:
+        if self._converter is None or isinstance(self.screen, ConfirmDeleteScreen):
+            self.exit()
+        else:
+            self._ask_to_stop_converting("Quit", self.exit)
 
     # Comparing two sources
 

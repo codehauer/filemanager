@@ -42,6 +42,31 @@ class DevFolder:
     size_bytes: int
 
 @dataclass
+class DvdTitle:
+    """One video on a DVD, like the film, an episode or a trailer."""
+    number: int
+    seconds: float
+    audio_count: int
+
+@dataclass
+class Dvd:
+    """A folder on disk that contains a VIDEO_TS folder."""
+    path: str
+    size_bytes: int = 0
+    titles: list[DvdTitle] = field(default_factory=list[DvdTitle])
+    unreadable_titles: int = 0
+    error: str | None = None
+    """Why the DVD cannot be converted, or None if it can."""
+    all_titles: bool = False
+    """Whether to convert all titles instead of only the longest one."""
+
+    @property
+    def chosen_titles(self) -> list[DvdTitle]:
+        if self.all_titles or not self.titles:
+            return self.titles
+        return [max(self.titles, key=lambda title: title.seconds)]
+
+@dataclass
 class IndexResult:
     """What an indexing run changed in the index."""
     added_files: int

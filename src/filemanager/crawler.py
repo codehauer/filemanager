@@ -6,7 +6,7 @@ import os
 import stat
 from sqlite3 import Connection
 
-from filemanager.database import add_file, delete_files_by_path, get_file_paths
+from filemanager.database import add_file, delete_files_by_path, get_file_paths, get_files_in_folder
 from filemanager.entities import File, IndexResult, Source
 from filemanager.ocr import get_image_text, is_image
 from filemanager.pdf import get_pdf_text, is_pdf
@@ -73,6 +73,15 @@ def is_missing(path: str) -> bool:
         return True
     except OSError:
         return False
+
+def remove_missing_files(connection: Connection, folder: str) -> None:
+    """Removes the files below a folder that no longer exist on disk from the index of every source."""
+    missing: dict[int, list[str]] = {}
+    for source_id, path in get_files_in_folder(connection, folder):
+        if is_missing(path):
+            missing.setdefault(source_id, []).append(path)
+    for source_id, paths in missing.items():
+        delete_files_by_path(connection, source_id, paths)
 
 def index_files(connection: Connection, source: Source, on_progress: ProgressCallback | None = None) -> IndexResult:
     """

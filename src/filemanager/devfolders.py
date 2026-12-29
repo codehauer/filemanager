@@ -5,8 +5,7 @@ import shutil
 from sqlite3 import Connection
 import sys
 
-from filemanager.crawler import is_missing
-from filemanager.database import delete_files_by_path, get_files_in_folder
+from filemanager.crawler import remove_missing_files
 from filemanager.entities import DevFolder, Source
 
 GIT_FOLDER = ".git"
@@ -16,6 +15,18 @@ DEV_FOLDER_NAMES = {
     GIT_FOLDER, ".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox",
     ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo",
 }
+
+def _is_nuget_folder(path: Path) -> bool:
+    """
+    Whether a folder only contains packages restored by NuGet, each stored like Foo.1.0.0/Foo.1.0.0.nupkg.
+
+    Every subfolder is checked, because JavaScript monorepos keep their own source code in a folder called packages.
+    """
+    try:
+        packages = [entry for entry in path.iterdir() if entry.is_dir()]
+        return bool(packages) and all((package / f"{package.name}.nupkg").is_file() for package in packages)
+    except OSError:
+        return False
 
 # These names can also belong to ordinary folders, or to a folder with settings like ~/.gradle,
 # so something else has to show that a tool created them.
@@ -27,6 +38,7 @@ DEV_FOLDER_CHECKS: dict[str, Callable[[Path], bool]] = {
         (path.parent / name).is_file()
         for name in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
     ),
+    "packages": _is_nuget_folder,
 }
 
 def is_dev_folder(path: Path) -> bool:
@@ -85,9 +97,4 @@ def delete_dev_folder(connection: Connection, folder: DevFolder) -> None:
     try:
         shutil.rmtree(folder.path)
     finally:
-        missing: dict[int, list[str]] = {}
-        for source_id, path in get_files_in_folder(connection, folder.path):
-            if is_missing(path):
-                missing.setdefault(source_id, []).append(path)
-        for source_id, paths in missing.items():
-            delete_files_by_path(connection, source_id, paths)
+        remove_missing_files(connection, folder.path)
