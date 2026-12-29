@@ -1,13 +1,13 @@
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import filecmp
 from itertools import groupby
-from sqlite3 import Connection
+from sqlite3 import Connection, Error as DatabaseError
 from pathlib import Path
 import subprocess
 from urllib.parse import quote
 
-from filemanager.database import find_duplicates, find_shared_files, delete_file, get_file_sizes, get_source_totals
-from filemanager.entities import File, FileTypeStats, IndexResult, IndexSummary, Source
+from filemanager.database import find_duplicates, find_shared_files, delete_file, get_copies, get_file_sizes, get_source_totals
+from filemanager.entities import DeletionResult, File, FileTypeStats, IndexResult, IndexSummary, Source
 from filemanager.filetypes import get_file_type, get_suffix
 
 def find_file_duplicates(connection: Connection, source: Source) -> list[list[File]]:
@@ -97,9 +97,42 @@ def has_other_copy(file: File, others: Iterable[File]) -> bool:
     return False
 
 def remove_file(connection: Connection, file: File):
-    file_path = Path(file.path)
-    file_path.unlink()
-    delete_file(connection, file)
+    """Deletes a file from disk and from the index."""
+    with connection:
+        # Reserves the database first. If it is in use, this fails before the file is gone from the disk.
+        connection.execute("BEGIN IMMEDIATE")
+        Path(file.path).unlink()
+        delete_file(connection, file)
+
+def delete_duplicates(
+    connection: Connection, files: list[File], source_ids: list[int], approved_ids: set[int],
+    on_progress: Callable[[int, File], None] | None = None,
+) -> DeletionResult:
+    """
+    Deletes files that have another copy in the given sources. The last copy of a file is kept.
+
+    The only exception are files whose id is in approved_ids. The user must have agreed to losing all copies of them.
+    The files are checked and deleted one after the other, so a copy that was just deleted does not count anymore.
+    on_progress is called before each file with the number of files that are done.
+    """
+    result = DeletionResult()
+    for number, file in enumerate(files):
+        if on_progress is not None:
+            on_progress(number, file)
+        try:
+            if file.id not in approved_ids and not has_other_copy(file, get_copies(connection, file, source_ids)):
+                result.kept.append((file, "No identical copy was found on disk. Index again to update the list."))
+                continue
+            remove_file(connection, file)
+        except OSError as error:
+            result.kept.append((file, str(error)))
+        except DatabaseError as error:
+            # The others would most likely fail too, each after waiting for the database.
+            result.kept += [(other, f"The index could not be updated: {error}") for other in files[number:]]
+            break
+        else:
+            result.deleted.append(file)
+    return result
 
 def show_in_file_manager(path: Path) -> None:
     """

@@ -18,6 +18,7 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 - **Development folder cleanup**: find folders like `.venv`, `node_modules` and `.git` in a source and delete them all at once.
 - **DVD conversion**: convert DVD rips (folders with a `VIDEO_TS` folder) to mp4 files and delete the originals.
 - **Phone notifications**: get a push notification through [ntfy](https://ntfy.sh) when indexing finishes.
+- **Bulk deletion**: select copies in several duplicate groups and delete them together. If every copy in a group is selected, you are warned and have to agree to it explicitly.
 - **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed. A bar compares the size now with the size without duplicates.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
 
@@ -81,7 +82,7 @@ These steps are for the terminal app. In the web app, all actions are buttons: c
 1. Press `a` to add a source. Give it a name, choose the folder to index and whether to read text in its images (OCR).
 2. Select the source in the table and press `i` to index it. The progress appears at the bottom of the screen.
 3. Press `d` to open the duplicates of the selected source.
-4. In the duplicates view, move to a file and press `x` (or `Del`) to delete it. Confirm with `y`.
+4. In the duplicates view, move to a file and press `x` (or `Del`) to delete it. Confirm with `y`. To delete several files at once, select them with `Space` first. If you select all copies in a group, you have to check a box in the dialog before you can confirm, because no copy would be left.
 5. Press `c` to compare the selected source with another one. Both have to be indexed. Files that exist in both are listed with the name of their source and can be deleted the same way.
 6. Press `s` to search the text of the files in the selected source. Press `Enter` on a result to show it in your file manager.
 7. Press `t` to see how many files of each type the selected source has.
@@ -123,7 +124,9 @@ These are for the terminal app.
 
 | Key | Action |
 | --- | --- |
-| `x` / `Del` | Delete the selected file |
+| `Space` / `Enter` / click | Select or deselect the file |
+| `c` | Clear the selection |
+| `x` / `Del` | Delete the selected files, or the file under the cursor if none are selected |
 | `Esc` | Back to the sources |
 
 **Statistics**
@@ -180,7 +183,7 @@ These are for the terminal app.
 - Re-indexing a source adds files whose path is not in the index yet and removes files that no longer exist on disk. Moved or renamed files are removed under their old path and added under the new one. Files whose content was changed outside the app are not noticed.
 - If the source folder itself is missing, for example because a drive is not connected, indexing fails and the index is kept.
 - The duplicates view (`d`) searches **within one source**, comparing (`c`) searches **across two sources**. Comparing lists only files that exist in both, with all of their copies. Sources whose folders overlap cannot be compared, because they share the same files on disk.
-- Before a duplicate is deleted, it is compared with the other copies on disk. If no identical copy is left, for example because the index is outdated, the file is kept.
+- Before a duplicate is deleted, it is compared with the other copies on disk. If no identical copy is left, for example because the index is outdated, the file is kept. This also applies to bulk deletion, except for groups in which you selected all copies and agreed to delete them.
 - Resetting a source removes all of its files from the index, but keeps the source and its settings. Indexing it again then picks up changed files and extracts all text from scratch.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
 - Development folders are searched on disk, so the source does not have to be indexed. These are found:

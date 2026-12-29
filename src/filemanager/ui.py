@@ -19,6 +19,7 @@ from textual.timer import Timer
 from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList, ProgressBar, SelectionList, Static, Tree
 from textual.widgets.option_list import Option
 from textual.widgets.selection_list import Selection
+from textual.widgets.tree import TreeNode
 from textual.worker import Worker, get_current_worker  # pyright: ignore[reportUnknownVariableType]
 from textual_fspicker import SelectDirectory
 
@@ -26,11 +27,11 @@ from filemanager.crawler import MAX_FILE_SIZE, index_files
 from filemanager.database import add_source, create_tables, delete_source, get_default_database_path, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
 from filemanager.devfolders import GIT_FOLDER, delete_dev_folder, find_dev_folders
 from filemanager.dvd import DvdConverter, find_dvd_folders, is_handbrake_installed, read_dvd
-from filemanager.entities import DEFAULT_NTFY_SERVER, DevFolder, Dvd, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
+from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
 from filemanager.formatting import format_duration, format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
-from filemanager.tasks import find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, has_other_copy, remove_file, show_in_file_manager, sources_overlap, summarize_indexing
+from filemanager.tasks import delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_in_file_manager, sources_overlap, summarize_indexing
 from filemanager.web import add_server_arguments, run_server
 
 
@@ -334,6 +335,30 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
         color: $text-muted;
     }
 
+    #danger {
+        width: 1fr;
+        color: $error;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+
+    #consent {
+        width: 1fr;
+        height: auto;
+        margin-top: 1;
+    }
+
+    /* Unchecked boxes show a dim X by default, which could look like the user had agreed already. */
+    #consent > .toggle--button {
+        color: $panel;
+        background: $panel;
+    }
+
+    #consent.-on > .toggle--button {
+        color: $text;
+        background: $error;
+    }
+
     #buttons {
         height: auto;
         align-horizontal: right;
@@ -350,30 +375,46 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
         Binding("y", "confirm", "Delete"),
     ]
 
-    def __init__(self, title: str, message: str, subject: str, warning: str, button: str = "Delete") -> None:
+    def __init__(
+        self, title: str, message: str, subject: str, warning: str, button: str = "Delete", danger: str = "", consent: str = ""
+    ) -> None:
+        """With a consent text, a box with this text has to be checked before the dialog can be confirmed."""
         super().__init__()
         self._title = title
         self._message = message
         self._subject = subject
         self._warning = warning
         self._button = button
+        self._danger = danger
+        self._consent = consent
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog") as dialog:
             dialog.border_title = f"🗑 {self._title}"
             yield Label(self._message)
             yield Label(self._subject, id="subject", markup=False)
+            if self._danger:
+                yield Label(self._danger, id="danger", markup=False)
             yield Label(self._warning, id="warning")
+            if self._consent:
+                yield Checkbox(Text(self._consent), value=False, id="consent")
             with Horizontal(id="buttons"):
                 yield Button("Cancel", variant="default", id="cancel")
-                yield Button(self._button, variant="error", id="delete")
+                yield Button(self._button, variant="error", id="delete", disabled=bool(self._consent))
 
     def on_mount(self) -> None:
         # Focus Cancel so pressing enter by accident does not delete anything.
         self.query_one("#cancel", Button).focus()
 
+    @on(Checkbox.Changed, "#consent")
+    def _consent_changed(self, event: Checkbox.Changed) -> None:
+        self.query_one("#delete", Button).disabled = not event.value
+
     @on(Button.Pressed, "#delete")
     def action_confirm(self) -> None:
+        if self._consent and not self.query_one("#consent", Checkbox).value:
+            self.notify("Check the box first to agree to this.", severity="warning")
+            return
         self.dismiss(True)
 
     @on(Button.Pressed, "#cancel")
@@ -443,7 +484,7 @@ class ChooseSourceScreen(ModalScreen[Source | None]):
 
 class DuplicatesScreen(Screen[None]):
     """
-    Lists groups of duplicated files and allows deleting single copies.
+    Lists groups of duplicated files and allows deleting single copies or several selected ones at once.
 
     Shows either the duplicates within one source or, if there are several, the files that exist in all of them.
     """
@@ -476,14 +517,24 @@ class DuplicatesScreen(Screen[None]):
 
     BINDINGS = [
         Binding("escape", "back", "Back"),
-        Binding("delete,x", "delete_file", "Delete file"),
+        # The tree would use space to fold groups, so this has to come first.
+        Binding("space", "toggle_file", "Select", priority=True),
+        Binding("c", "clear_selection", "Clear selection"),
+        Binding("delete,x", "delete_files", "Delete"),
     ]
+
+    MAX_LISTED_FILES = 5
+    """How many files the confirmation lists by name."""
 
     SAVINGS_BAR_WIDTH = 30
 
-    def __init__(self, connection: Connection, sources: list[Source], groups: list[list[File]]) -> None:
+    def __init__(self, database_path: str, connection: Connection, sources: list[Source], groups: list[list[File]]) -> None:
         super().__init__()
+        self._database_path = database_path
         self._connection = connection
+        self._selected: set[int | None] = set()
+        """The ids of the selected files."""
+        self._deleting = False
         self._sources = {source.id: source for source in sources}
         self._groups = groups
         names = " and ".join(source.name for source in sources)
@@ -499,7 +550,7 @@ class DuplicatesScreen(Screen[None]):
 
         with Container(id="duplicates-panel") as panel:
             panel.border_title = f"⧉ Duplicates {self._scope}"
-            panel.border_subtitle = "biggest savings first · x delete file"
+            panel.border_subtitle = self._panel_hint()
 
             tree = Tree[File | None]("Duplicates", id="duplicates")
             tree.show_root = False
@@ -519,40 +570,28 @@ class DuplicatesScreen(Screen[None]):
         return len(group) > 1 and len({file.source_id for file in group}) == len(self._sources)
 
     def _rebuild(self) -> None:
-        """Redraws the tree and the stat cards from self._groups, keeping the cursor at about the same line."""
+        """
+        Redraws the tree and the stat cards from self._groups, keeping the cursor at about the same line.
+
+        Files that are not listed anymore are deselected.
+        """
         self._groups = sorted(
             (group for group in self._groups if self._is_duplicate_group(group)),
             key=lambda group: group[0].size_bytes * (len(group) - 1),
             reverse=True,
         )
 
+        self._selected &= {file.id for group in self._groups for file in group}
+
         tree = self._tree()
         cursor_line = tree.cursor_line
         tree.clear()
-        name_width = max(cell_len(source.name) for source in self._sources.values())
 
         for group in self._groups:
-            size = group[0].size_bytes
-            label = Text.assemble(
-                ("● ", "bold magenta"),
-                (f"{len(group)} copies", "bold"),
-                ("  ·  ", "dim"),
-                (f"{format_size(size)} each", "cyan"),
-                ("  ·  ", "dim"),
-                (f"{format_size(size * (len(group) - 1))} wasted", "yellow"),
-            )
-            node = tree.root.add(label, expand=True)
-
+            node = tree.root.add(self._group_label(group), expand=True)
             for file in group:
-                source = self._sources[file.source_id]
-                source_path = Path(source.path)
-                path = Path(file.path)
-                shown = path.relative_to(source_path) if path.is_relative_to(source_path) else path
-                folder = "" if str(shown.parent) == "." else f"{shown.parent}/"
-                leaf = Text.assemble((folder, "dim"), (shown.name, "bold"))
-                if len(self._sources) > 1:
-                    leaf = Text.assemble((set_cell_size(source.name, name_width), "green"), "  ", leaf)
-                node.add_leaf(leaf, data=file)
+                node.add_leaf(self._file_label(file), data=file)
+        self._update_hint()
 
         if cursor_line >= 0:
             self.call_after_refresh(lambda: setattr(tree, "cursor_line", min(cursor_line, tree.last_line)))
@@ -562,6 +601,32 @@ class DuplicatesScreen(Screen[None]):
         self.query_one("#stat-files", StatCard).set_value(str(sum(len(group) for group in self._groups)))
         self.query_one("#stat-wasted", StatCard).set_value(format_size(wasted))
         self.query_one("#savings", Static).update(self._savings_text(wasted))
+
+    def _group_label(self, group: list[File]) -> Text:
+        size = group[0].size_bytes
+        label = Text.assemble(
+            ("● ", "bold magenta"),
+            (f"{len(group)} copies", "bold"),
+            ("  ·  ", "dim"),
+            (f"{format_size(size)} each", "cyan"),
+            ("  ·  ", "dim"),
+            (f"{format_size(size * (len(group) - 1))} wasted", "yellow"),
+        )
+        if self._is_fully_selected(group):
+            label.append("  ⚠ all copies selected", "bold red")
+        return label
+
+    def _file_label(self, file: File) -> Text:
+        source = self._sources[file.source_id]
+        source_path = Path(source.path)
+        path = Path(file.path)
+        shown = path.relative_to(source_path) if path.is_relative_to(source_path) else path
+        folder = "" if str(shown.parent) == "." else f"{shown.parent}/"
+        label = Text("☑ ", "bold red") if file.id in self._selected else Text("☐ ", "dim")
+        if len(self._sources) > 1:
+            name_width = max(cell_len(source.name) for source in self._sources.values())
+            label.append(set_cell_size(source.name, name_width), "green").append("  ")
+        return label.append(folder, "dim").append(shown.name, "bold")
 
     def _savings_text(self, wasted: int) -> Text:
         """Compares the size of the sources now with their size if only one copy of each duplicate was kept."""
@@ -579,46 +644,149 @@ class DuplicatesScreen(Screen[None]):
         )
 
     def action_back(self) -> None:
+        if self._deleting:
+            self.notify("Files are still being deleted.", severity="warning")
+            return
         self.dismiss(None)
 
-    def action_delete_file(self) -> None:
+    # Selecting
+
+    def _is_fully_selected(self, group: list[File]) -> bool:
+        return all(file.id in self._selected for file in group)
+
+    def _panel_hint(self) -> str:
+        files = [file for group in self._groups for file in group if file.id in self._selected]
+        if not files:
+            return "biggest savings first · space select · x delete file"
+        size = format_size(sum(file.size_bytes for file in files))
+        return f"{plural(len(files), 'file')} selected, {size} · c clear · x delete selected"
+
+    def _update_hint(self) -> None:
+        self.query_one("#duplicates-panel", Container).border_subtitle = self._panel_hint()
+
+    def action_toggle_file(self) -> None:
         node = self._tree().cursor_node
-        file = node.data if node is not None else None
-        if file is None:
-            self.notify("Select a file (not a group) to delete it.", severity="warning")
+        if node is None:
             return
+        if node.data is None:
+            node.toggle()
+        else:
+            self._toggle_file(node)
+
+    @on(Tree.NodeSelected, "#duplicates")
+    def _node_chosen(self, event: Tree.NodeSelected[File | None]) -> None:
+        """Enter and clicks select files too."""
+        if event.node.data is not None:
+            self._toggle_file(event.node)
+
+    def _toggle_file(self, node: TreeNode[File | None]) -> None:
+        file = node.data
+        if file is None or self._deleting:
+            return
+        self._selected ^= {file.id}
+        node.set_label(self._file_label(file))
+        if node.parent is not None:
+            group = [child.data for child in node.parent.children if child.data is not None]
+            node.parent.set_label(self._group_label(group))
+        self._update_hint()
+
+    def action_clear_selection(self) -> None:
+        if self._selected and not self._deleting:
+            self._selected.clear()
+            self._rebuild()
+
+    # Deleting
+
+    def action_delete_files(self) -> None:
+        """Deletes the selected files or, if none are selected, the one under the cursor."""
+        if self._deleting:
+            return
+        files = [file for group in self._groups for file in group if file.id in self._selected]
+        if not files:
+            node = self._tree().cursor_node
+            if node is None or node.data is None:
+                self.notify("Select a file (not a group) to delete it.", severity="warning")
+                return
+            files = [node.data]
+
+        lost_groups = [group for group in self._groups if self._is_fully_selected(group)]
+        # Only these files may be deleted without leaving a copy.
+        approved_ids = {file.id for group in lost_groups for file in group if file.id is not None}
 
         def on_answer(confirmed: bool | None) -> None:
             if confirmed:
-                self._delete(file)
+                self._deleting = True
+                self._delete_files(files, approved_ids)
 
-        dialog = ConfirmDeleteScreen(
-            title="Delete file",
-            message="This file will be deleted from disk and removed from the index:",
-            subject=f"{file.path} ({format_size(file.size_bytes)})",
+        self.app.push_screen(self._confirmation(files, lost_groups), on_answer)  # pyright: ignore[reportUnknownMemberType]
+
+    def _confirmation(self, files: list[File], lost_groups: list[list[File]]) -> ConfirmDeleteScreen:
+        if len(files) == 1:
+            return ConfirmDeleteScreen(
+                title="Delete file",
+                message="This file will be deleted from disk and removed from the index:",
+                subject=f"{files[0].path} ({format_size(files[0].size_bytes)})",
+                warning="This cannot be undone.",
+            )
+
+        danger = consent = ""
+        if lost_groups:
+            names = [f"• {Path(group[0].path).name} ({len(group)} copies)" for group in lost_groups[:self.MAX_LISTED_FILES]]
+            if len(lost_groups) > len(names):
+                names.append(f"… and {len(lost_groups) - len(names):,} more")
+            danger = "\n".join([
+                f"⚠ You selected ALL copies in {plural(len(lost_groups), 'group')}. No copy {self._scope} will be left of:", *names,
+            ])
+            consent = f"Yes, delete all copies in {plural(len(lost_groups), 'group')}"
+        return ConfirmDeleteScreen(
+            title="Delete selected files",
+            message="These files will be deleted from disk and from the index:",
+            subject=f"{plural(len(files), 'file')}, {format_size(sum(file.size_bytes for file in files))}",
             warning="This cannot be undone.",
+            danger=danger,
+            consent=consent,
         )
-        self.app.push_screen(dialog, on_answer)  # pyright: ignore[reportUnknownMemberType]
 
-    def _delete(self, file: File) -> None:
-        group = next(group for group in self._groups if any(other.id == file.id for other in group))
+    @work(thread=True)
+    def _delete_files(self, files: list[File], approved_ids: set[int]) -> None:
+        """Runs in a background thread with its own connection, since comparing many large files takes a while."""
+        last_update = 0.0
+
+        def on_progress(done: int, _: File) -> None:
+            nonlocal last_update
+            now = time.monotonic()
+            if now - last_update >= 0.1:
+                last_update = now
+                self.app.call_from_thread(self._show_progress, done, len(files))  # pyright: ignore[reportUnknownMemberType]
+
+        source_ids = [source_id for source_id in self._sources if source_id is not None]
         try:
-            if not has_other_copy(file, [other for other in group if other.id != file.id]):
-                self.notify(
-                    "No identical copy was found on disk, so the file was kept. Index again to update the list.",
-                    title="Not deleted",
-                    severity="warning",
-                )
-                return
-            remove_file(self._connection, file)
-        except OSError as error:
-            self.notify(str(error), title="Could not delete file", severity="error")
-            return
+            with closing(connect(self._database_path)) as connection:
+                result = delete_duplicates(connection, files, source_ids, approved_ids, on_progress)
+        except DatabaseError as error:
+            result = DeletionResult(kept=[(file, str(error)) for file in files])
+        self.app.call_from_thread(self._files_deleted, result)  # pyright: ignore[reportUnknownMemberType]
 
-        self._groups = [[other for other in group if other.id != file.id] for group in self._groups]
+    def _show_progress(self, done: int, total: int) -> None:
+        self.query_one("#duplicates-panel", Container).border_subtitle = f"deleting file {done + 1:,} of {total:,}…"
+
+    def _files_deleted(self, result: DeletionResult) -> None:
+        self._deleting = False
+        deleted_ids = {file.id for file in result.deleted}
+        self._groups = [[file for file in group if file.id not in deleted_ids] for group in self._groups]
         self._rebuild()
-        self.notify(f"Freed {format_size(file.size_bytes)}", title=f"Deleted {Path(file.path).name}")
 
+        if result.deleted:
+            what = Path(result.deleted[0].path).name if len(result.deleted) == 1 else plural(len(result.deleted), "file")
+            size = format_size(sum(file.size_bytes for file in result.deleted))
+            self.notify(f"Freed {size}", title=f"Deleted {what}", markup=False)
+        if result.kept:
+            file, reason = result.kept[0]
+            more = f"\n… and {len(result.kept) - 1:,} more" if len(result.kept) > 1 else ""
+            self.notify(
+                f"{file.path}\n{reason}{more}", title=f"{plural(len(result.kept), 'file')} not deleted",
+                severity="error", markup=False,
+            )
         if not self._groups:
             self.notify(f"No duplicates left {self._scope}.", title="All clean ✔")
             self.dismiss(None)
@@ -1790,7 +1958,7 @@ class FileManagerApp(App[None]):
             return
 
         # Refresh the file counts once the screen is closed, since files may have been deleted there.
-        self.push_screen(DuplicatesScreen(self._connection, [source], groups), lambda _: self.refresh_sources())
+        self.push_screen(DuplicatesScreen(self._database_path, self._connection, [source], groups), lambda _: self.refresh_sources())
 
     # Showing statistics
 
@@ -1966,7 +2134,7 @@ class FileManagerApp(App[None]):
             return
 
         # Refresh the file counts once the screen is closed, since files may have been deleted there.
-        self.push_screen(DuplicatesScreen(self._connection, [first, second], groups), lambda _: self.refresh_sources())
+        self.push_screen(DuplicatesScreen(self._database_path, self._connection, [first, second], groups), lambda _: self.refresh_sources())
 
     # Searching
 

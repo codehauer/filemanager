@@ -12,12 +12,12 @@ import webbrowser
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import uvicorn
 
 from filemanager.crawler import MAX_FILE_SIZE
 from filemanager.database import (
-    add_source, create_tables, delete_source, get_copies, get_default_database_path, get_file, get_ntfy_settings,
+    add_source, create_tables, delete_source, get_default_database_path, get_file, get_ntfy_settings,
     get_source_totals, get_sources, get_totals_by_source, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr,
 )
 from filemanager.dvd import is_handbrake_installed
@@ -26,8 +26,7 @@ from filemanager.jobs import ConflictError, Jobs, Message, split_path
 from filemanager.notifications import is_valid_server_url, is_valid_topic
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
 from filemanager.tasks import (
-    find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, has_other_copy, remove_file,
-    show_in_file_manager, sources_overlap,
+    delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_in_file_manager, sources_overlap,
 )
 
 PAGES_FOLDER = Path(__file__).parent / "webui"
@@ -108,6 +107,20 @@ class Duplicates(BaseModel):
     total_bytes: int
     """Size of all files in the sources, not only of the duplicates."""
     groups: list[DuplicateGroup]
+
+class DuplicateSelection(BaseModel):
+    source_ids: list[int] = Field(min_length=1, max_length=2)
+    file_ids: list[int]
+    approved_ids: list[int] = []
+    """The files that may be deleted without leaving a copy, because the user explicitly agreed to it."""
+
+class KeptFile(BaseModel):
+    path: str
+    reason: str
+
+class DeletedDuplicates(BaseModel):
+    deleted_ids: list[int]
+    kept: list[KeptFile]
 
 class TypeStats(BaseModel):
     name: str
@@ -388,21 +401,27 @@ def list_duplicates(source_ids: SourceIds, connection: ConnectionDependency, job
         ],
     )
 
-@api.delete("/files/{file_id}", status_code=204)
-def delete_duplicate(file_id: int, source_ids: SourceIds, connection: ConnectionDependency, jobs: JobsDependency) -> None:
-    """Deletes a file from disk, but only if another copy of it exists in the given sources."""
+@api.post("/duplicates/delete")
+def delete_selected_duplicates(
+    data: DuplicateSelection, connection: ConnectionDependency, jobs: JobsDependency
+) -> DeletedDuplicates:
+    """Deletes files from disk. The last copy in the given sources is kept, unless deleting it was approved."""
     # Requests run in parallel. Without the lock, deleting two copies at once could find each other's copy and lose both.
     with jobs.lock:
-        file = get_file(connection, file_id)
-        if file is None:
-            raise HTTPException(404, "This file is not in the index anymore.")
         jobs.check_not_deleting_folders()
-        jobs.check_no_overlapping_indexing(find_source(connection, file.source_id))
-        if not has_other_copy(file, get_copies(connection, file, source_ids)):
-            raise HTTPException(
-                409, "No identical copy was found on disk, so the file was kept. Index again to update the list."
-            )
-        remove_file(connection, file)
+        for source_id in data.source_ids:
+            jobs.check_no_overlapping_indexing(find_source(connection, source_id))
+        files: list[File] = []
+        for file_id in dict.fromkeys(data.file_ids):
+            file = get_file(connection, file_id)
+            if file is None or file.source_id not in data.source_ids:
+                raise HTTPException(409, "The list is outdated, so nothing was deleted. Reload the page and try again.")
+            files.append(file)
+        result = delete_duplicates(connection, files, data.source_ids, set(data.approved_ids))
+    return DeletedDuplicates(
+        deleted_ids=[file.id for file in result.deleted if file.id is not None],
+        kept=[KeptFile(path=file.path, reason=reason) for file, reason in result.kept],
+    )
 
 @api.post("/files/{file_id}/show", status_code=204)
 def show_file(file_id: int, connection: ConnectionDependency) -> None:

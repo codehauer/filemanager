@@ -12,6 +12,13 @@ class File:
     text_content: Optional[str] = None
 
 @dataclass
+class DeletionResult:
+    """What happened to files that should be deleted."""
+    deleted: list[File] = field(default_factory=list[File])
+    kept: list[tuple[File, str]] = field(default_factory=list[tuple[File, str]])
+    """The files that were not deleted, each with the reason."""
+
+@dataclass
 class SearchResult:
     file: File
     snippet: list[tuple[str, bool]]

@@ -74,6 +74,12 @@ export interface Duplicates {
   groups: DuplicateGroup[];
 }
 
+export interface DeletedDuplicates {
+  deleted_ids: number[];
+  /** The files that were not deleted, with the reason. */
+  kept: {path: string; reason: string}[];
+}
+
 export interface TypeStats {
   name: string;
   file_count: number;

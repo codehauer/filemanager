@@ -1,6 +1,8 @@
 import {useQuery} from '@tanstack/react-query';
+import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
+import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack} from '@astryxdesign/core/HStack';
@@ -111,6 +113,8 @@ interface ConfirmDialogProps {
   warning: string;
   actionLabel?: string;
   actionIcon?: LucideIcon;
+  /** A danger that has to be agreed to by checking a box, before the action can be confirmed. */
+  danger?: {title: string; text: string; consent: string};
   onClose: () => void;
   onConfirm: () => Promise<unknown>;
 }
@@ -123,9 +127,11 @@ export function ConfirmDialog({
   warning,
   actionLabel = 'Delete',
   actionIcon = Trash2,
+  danger,
   onClose,
   onConfirm,
 }: ConfirmDialogProps) {
+  const [hasAgreed, setHasAgreed] = useState(false);
   return (
     <Dialog isOpen onOpenChange={onClose} width={520} purpose="form">
       <Layout
@@ -138,9 +144,13 @@ export function ConfirmDialog({
               <Text weight="semibold" className="wrap">
                 {subject}
               </Text>
+              {danger && (
+                <Banner status="error" title={danger.title} description={<span className="wrap">{danger.text}</span>} />
+              )}
               <Text color="secondary" className="wrap">
                 {warning}
               </Text>
+              {danger && <CheckboxInput label={danger.consent} value={hasAgreed} onChange={setHasAgreed} />}
             </VStack>
           </LayoutContent>
         }
@@ -151,6 +161,7 @@ export function ConfirmDialog({
               <Button
                 label={actionLabel}
                 variant="destructive"
+                isDisabled={danger && !hasAgreed}
                 icon={<Icon icon={actionIcon} size="sm" />}
                 clickAction={async () => {
                   await onConfirm();

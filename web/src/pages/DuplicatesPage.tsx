@@ -1,17 +1,28 @@
 import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {useVirtualizer} from '@tanstack/react-virtual';
 import {Badge} from '@astryxdesign/core/Badge';
+import {Button} from '@astryxdesign/core/Button';
+import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {HStack} from '@astryxdesign/core/HStack';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Text} from '@astryxdesign/core/Text';
-import {Trash2} from 'lucide-react';
+import {Trash2, X} from 'lucide-react';
 import {useMemo, useRef, useState} from 'react';
 
-import {duplicatesQuery, request, sourceParameters, sourcesQuery, type DuplicateGroup, type IndexedFile, type Source} from '../api';
+import {
+  duplicatesQuery,
+  request,
+  sourcesQuery,
+  type DeletedDuplicates,
+  type DuplicateGroup,
+  type IndexedFile,
+  type Source,
+} from '../api';
 import {Centered, ConfirmDialog, FilePath, LoadError, StatCard, useNotify, useRun, Working} from '../components';
-import {formatCount, formatShare, formatSize, sum} from '../format';
+import {formatCount, formatShare, formatSize, plural, sum} from '../format';
 import {RequiresIndex, useSource} from './SourcePage';
 
 export function DuplicatesPage() {
@@ -23,6 +34,16 @@ export function DuplicatesPage() {
   );
 }
 
+/** How many files the confirmation lists by name. */
+const MAX_LISTED_FILES = 5;
+
+/** Files to delete, and the groups of which no copy would be left. */
+interface Deletion {
+  files: IndexedFile[];
+  size: number;
+  lostGroups: DuplicateGroup[];
+}
+
 const wastedBytes = (group: DuplicateGroup) => group.size_bytes * (group.files.length - 1);
 
 /** Lists the duplicates within one source or, with several sources, the files that exist in all of them. */
@@ -30,35 +51,47 @@ export function DuplicatesView({sources}: {sources: Source[]}) {
   const sourceIds = sources.map(source => source.id);
   const query = duplicatesQuery(sourceIds);
   const {data, error, refetch} = useQuery(query);
-  const [asking, setAsking] = useState<{file: IndexedFile; size: number}>();
+  const [asking, setAsking] = useState<Deletion>();
+  const [selection, setSelection] = useState<ReadonlySet<number>>(new Set());
   const queryClient = useQueryClient();
   const notify = useNotify();
   const run = useRun();
 
-  async function deleteFile(file: IndexedFile, size: number) {
-    const isDone = await run(
-      () => request('DELETE', `/files/${file.id}?${sourceParameters(sourceIds)}`),
-      `${file.name} was not deleted`,
-    );
-    if (!isDone) {
-      return;
-    }
-    notify(`Deleted ${file.name}`, `Freed ${formatSize(size)}`);
-    // Changes the list right here, because loading a long one again takes a moment.
-    queryClient.setQueryData(query.queryKey, old => {
-      if (!old) {
-        return old;
+  async function deleteFiles({files, lostGroups}: Deletion) {
+    await run(async () => {
+      const {deleted_ids, kept} = await request<DeletedDuplicates>('POST', '/duplicates/delete', {
+        source_ids: sourceIds,
+        file_ids: files.map(file => file.id),
+        // The server keeps the last copy of all other files.
+        approved_ids: lostGroups.flatMap(group => group.files.map(file => file.id)),
+      });
+      const deletedIds = new Set(deleted_ids);
+      const deletedSize = sum(data?.groups ?? [], group => group.size_bytes * countSelected(group, deletedIds));
+      if (deletedIds.size) {
+        const [first] = files.filter(file => deletedIds.has(file.id));
+        notify(`Deleted ${deletedIds.size === 1 ? first?.name : plural(deletedIds.size, 'file')}`, `Freed ${formatSize(deletedSize)}`);
       }
-      const groups = old.groups
-        .map(group => ({...group, files: group.files.filter(other => other.id !== file.id)}))
-        .filter(({files}) => files.length > 1 && new Set(files.map(other => other.source_id)).size === sources.length)
-        .sort((a, b) => wastedBytes(b) - wastedBytes(a));
-      return {total_bytes: old.total_bytes - size, groups};
-    });
-    void queryClient.invalidateQueries(sourcesQuery);
-    void queryClient.invalidateQueries({queryKey: ['statistics']});
-    // The other lists can contain the file too.
-    void queryClient.invalidateQueries({queryKey: ['duplicates'], refetchType: 'none'});
+      if (kept.length) {
+        const more = kept.length > 1 ? `\n… and ${formatCount(kept.length - 1)} more` : '';
+        notify(`${plural(kept.length, 'file')} not deleted`, `${kept[0]!.path}\n${kept[0]!.reason}${more}`, 'error');
+      }
+      setSelection(old => new Set([...old].filter(id => !deletedIds.has(id))));
+      // Changes the list right here, because loading a long one again takes a moment.
+      queryClient.setQueryData(query.queryKey, old => {
+        if (!old) {
+          return old;
+        }
+        const groups = old.groups
+          .map(group => ({...group, files: group.files.filter(file => !deletedIds.has(file.id))}))
+          .filter(group => group.files.length > 1 && new Set(group.files.map(file => file.source_id)).size === sources.length)
+          .sort((a, b) => wastedBytes(b) - wastedBytes(a));
+        return {total_bytes: old.total_bytes - deletedSize, groups};
+      });
+      void queryClient.invalidateQueries(sourcesQuery);
+      void queryClient.invalidateQueries({queryKey: ['statistics']});
+      // The other lists can contain the files too.
+      void queryClient.invalidateQueries({queryKey: ['duplicates'], refetchType: 'none'});
+    }, 'Could not delete the files');
   }
 
   if (error) {
@@ -99,33 +132,66 @@ export function DuplicatesView({sources}: {sources: Source[]}) {
         hasValueLabel
         formatValueLabel={(value, max) => `${formatShare(value / max)} saved`}
       />
-      <DuplicateList groups={data.groups} sources={sources} onDelete={(file, size) => setAsking({file, size})} />
+      <DuplicateList groups={data.groups} sources={sources} selection={selection} onSelect={setSelection} onDelete={setAsking} />
       {asking && (
         <ConfirmDialog
-          title="Delete file"
-          message="This file will be deleted from disk and removed from the index:"
-          subject={`${asking.file.path} (${formatSize(asking.size)})`}
+          title={asking.files.length === 1 ? 'Delete file' : 'Delete selected files'}
+          message={`${asking.files.length === 1 ? 'This file' : 'These files'} will be deleted from disk and removed from the index:`}
+          subject={
+            asking.files.length === 1
+              ? `${asking.files[0]!.path} (${formatSize(asking.size)})`
+              : `${plural(asking.files.length, 'file')}, ${formatSize(asking.size)}`
+          }
+          danger={asking.lostGroups.length ? describeLoss(asking.lostGroups, sources) : undefined}
           warning="This cannot be undone."
           onClose={() => setAsking(undefined)}
-          onConfirm={() => deleteFile(asking.file, asking.size)}
+          onConfirm={() => deleteFiles(asking)}
         />
       )}
     </>
   );
 }
 
+function describeLoss(groups: DuplicateGroup[], sources: Source[]) {
+  const names = groups.slice(0, MAX_LISTED_FILES).map(({files}) => `• ${files[0]!.name} (${files.length} copies)`);
+  if (groups.length > names.length) {
+    names.push(`… and ${formatCount(groups.length - names.length)} more`);
+  }
+  const count = plural(groups.length, 'group');
+  return {
+    title: `You selected all copies in ${count}`,
+    text: `No copy in ${sources.map(source => source.name).join(' or ')} will be left of:\n${names.join('\n')}`,
+    consent: `Yes, delete all copies in ${count}`,
+  };
+}
+
+function countSelected(group: DuplicateGroup, selection: ReadonlySet<number>): number {
+  return group.files.filter(file => selection.has(file.id)).length;
+}
+
 interface DuplicateListProps {
   groups: DuplicateGroup[];
   sources: Source[];
-  onDelete: (file: IndexedFile, size: number) => void;
+  selection: ReadonlySet<number>;
+  onSelect: (selection: ReadonlySet<number>) => void;
+  onDelete: (deletion: Deletion) => void;
 }
 
 /** Only renders the rows that are visible, since there can be many thousands. */
-function DuplicateList({groups, sources, onDelete}: DuplicateListProps) {
+function DuplicateList({groups, sources, selection, onSelect, onDelete}: DuplicateListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const rows = useMemo(
     () => groups.flatMap(group => [{group, file: undefined}, ...group.files.map(file => ({group, file}))]),
     [groups],
+  );
+  // The list can change in the background, so only what is still in it counts as selected.
+  const selected: Deletion = useMemo(
+    () => ({
+      files: groups.flatMap(group => group.files.filter(file => selection.has(file.id))),
+      size: sum(groups, group => group.size_bytes * countSelected(group, selection)),
+      lostGroups: groups.filter(group => countSelected(group, selection) === group.files.length),
+    }),
+    [groups, selection],
   );
   const names = new Map(sources.map(source => [source.id, source.name]));
   const virtualizer = useVirtualizer({
@@ -139,8 +205,38 @@ function DuplicateList({groups, sources, onDelete}: DuplicateListProps) {
     overscan: 10,
   });
 
+  function toggle(file: IndexedFile) {
+    const changed = new Set(selection);
+    if (!changed.delete(file.id)) {
+      changed.add(file.id);
+    }
+    onSelect(changed);
+  }
+
   return (
     <div className="panel">
+      <div className="panel-bar">
+        <Text color={selected.files.length ? undefined : 'secondary'} hasTabularNumbers>
+          {selected.files.length
+            ? `${plural(selected.files.length, 'file')} selected, ${formatSize(selected.size)}`
+            : 'Select files to delete several at once'}
+        </Text>
+        <HStack gap={2} style={{marginInlineStart: 'auto'}}>
+          <Button
+            label="Clear selection"
+            icon={<Icon icon={X} size="sm" />}
+            isDisabled={!selected.files.length}
+            onClick={() => onSelect(new Set())}
+          />
+          <Button
+            label="Delete selected…"
+            variant="destructive"
+            icon={<Icon icon={Trash2} size="sm" />}
+            isDisabled={!selected.files.length}
+            onClick={() => onDelete(selected)}
+          />
+        </HStack>
+      </div>
       <div className="scroll" ref={scrollRef}>
         <div style={{height: virtualizer.getTotalSize(), position: 'relative'}}>
           {virtualizer.getVirtualItems().map(item => {
@@ -152,25 +248,37 @@ function DuplicateList({groups, sources, onDelete}: DuplicateListProps) {
                   <Text weight="semibold">{group.files.length} copies</Text>
                   <Text color="secondary">{formatSize(group.size_bytes)} each</Text>
                   <Text color="secondary">{formatSize(wastedBytes(group))} wasted</Text>
+                  {countSelected(group, selection) === group.files.length && <Badge variant="error" label="All copies selected" />}
                 </div>
               );
             }
             return (
-              <div key={item.key} className="row is-file" style={style}>
+              <div key={item.key} className="row is-file is-selectable" style={style} onClick={() => toggle(file)}>
+                {/* The row handles the click already. The checkbox itself is only used with the keyboard. */}
+                <span onClick={event => event.stopPropagation()}>
+                  <CheckboxInput
+                    label={`Select ${file.path}`}
+                    isLabelHidden
+                    value={selection.has(file.id)}
+                    onChange={() => toggle(file)}
+                  />
+                </span>
                 {sources.length > 1 && (
                   <Badge label={names.get(file.source_id)} variant={file.source_id === sources[0]?.id ? 'blue' : 'purple'} />
                 )}
                 <div className="grow">
                   <FilePath {...file} />
                 </div>
-                <IconButton
-                  label={`Delete ${file.path}`}
-                  tooltip="Delete file"
-                  size="sm"
-                  variant="ghost"
-                  icon={<Icon icon={Trash2} size="sm" color="error" />}
-                  onClick={() => onDelete(file, group.size_bytes)}
-                />
+                <span onClick={event => event.stopPropagation()}>
+                  <IconButton
+                    label={`Delete ${file.path}`}
+                    tooltip="Delete file"
+                    size="sm"
+                    variant="ghost"
+                    icon={<Icon icon={Trash2} size="sm" color="error" />}
+                    onClick={() => onDelete({files: [file], size: group.size_bytes, lostGroups: []})}
+                  />
+                </span>
               </div>
             );
           })}
