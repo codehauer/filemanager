@@ -5,7 +5,7 @@ import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {Text} from '@astryxdesign/core/Text';
-import {Trash2} from 'lucide-react';
+import {RefreshCw, Trash2} from 'lucide-react';
 import {useMemo, useRef, useState} from 'react';
 
 import {request, type DevFolder, type DevFolders} from '../api';
@@ -55,7 +55,7 @@ export function DevFoldersPage() {
         <EmptyState
           title="No development folders found"
           description="Folders like node_modules, .venv and .git are listed here."
-          actions={<Button label="Search again" onClick={searchAgain} />}
+          actions={<Button label="Search again" icon={<Icon icon={RefreshCw} size="sm" />} onClick={searchAgain} />}
         />
       </Centered>
     );

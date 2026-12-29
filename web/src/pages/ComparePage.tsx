@@ -6,7 +6,7 @@ import {HStack} from '@astryxdesign/core/HStack';
 import {Icon} from '@astryxdesign/core/Icon';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
-import {Folder} from 'lucide-react';
+import {ArrowLeft, Folder} from 'lucide-react';
 
 import {request, sourcesQuery, useIndexProgress, type ComparableSource, type Source} from '../api';
 import {Centered, LoadError, Working} from '../components';
@@ -73,7 +73,12 @@ function Comparison({other}: {other: Source}) {
         <Text>
           Files that exist in both <strong>{source.name}</strong> and <strong>{other.name}</strong>
         </Text>
-        <Button label="Choose another source" size="sm" href={`/sources/${source.id}/compare`} />
+        <Button
+          label="Choose another source"
+          size="sm"
+          icon={<Icon icon={ArrowLeft} size="sm" />}
+          href={`/sources/${source.id}/compare`}
+        />
       </HStack>
       {isOtherIndexing ? <Working title={`${other.name} is still being indexed`} /> : <DuplicatesView sources={[source, other]} />}
     </>

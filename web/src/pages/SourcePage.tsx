@@ -8,7 +8,7 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {Tab, TabList} from '@astryxdesign/core/TabList';
 import {Text} from '@astryxdesign/core/Text';
 import {VStack} from '@astryxdesign/core/VStack';
-import {RefreshCw} from 'lucide-react';
+import {ChartPie, Copy, Disc3, FolderCode, GitCompare, LayoutGrid, RefreshCw, Search} from 'lucide-react';
 import {createContext, useContext, type ReactNode} from 'react';
 
 import {sourcesQuery, useIndexProgress, type Source} from '../api';
@@ -17,12 +17,12 @@ import {formatCount} from '../format';
 import {SourceMenu, useStartIndexing} from '../sourceActions';
 
 const TABS = [
-  ['', 'Statistics'],
-  ['duplicates', 'Duplicates'],
-  ['compare', 'Compare'],
-  ['search', 'Search'],
-  ['dev-folders', 'Dev folders'],
-  ['dvds', 'DVDs'],
+  ['', 'Statistics', ChartPie],
+  ['duplicates', 'Duplicates', Copy],
+  ['compare', 'Compare', GitCompare],
+  ['search', 'Search', Search],
+  ['dev-folders', 'Dev folders', FolderCode],
+  ['dvds', 'DVDs', Disc3],
 ] as const;
 
 const SourceContext = createContext<Source | undefined>(undefined);
@@ -52,7 +52,10 @@ export function SourcePage() {
   if (!source) {
     return (
       <Centered>
-        <EmptyState title="This source does not exist" actions={<Button label="All sources" href="/" />} />
+        <EmptyState
+          title="This source does not exist"
+          actions={<Button label="All sources" icon={<Icon icon={LayoutGrid} size="sm" />} href="/" />}
+        />
       </Centered>
     );
   }
@@ -76,8 +79,8 @@ export function SourcePage() {
           </HStack>
         </HStack>
         <TabList value={pathname.split('/')[3] ?? ''} onChange={tab => void navigate({to: tab ? `${base}/${tab}` : base})} hasDivider>
-          {TABS.map(([value, label]) => (
-            <Tab key={value} value={value} label={label} />
+          {TABS.map(([value, label, icon]) => (
+            <Tab key={value} value={value} label={label} icon={<Icon icon={icon} size="sm" />} />
           ))}
         </TabList>
         {/* The key makes sure that nothing selected in one source is kept for the next one. */}

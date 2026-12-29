@@ -2,7 +2,9 @@ import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack} from '@astryxdesign/core/HStack';
+import {Icon} from '@astryxdesign/core/Icon';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
+import {Square} from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
 
 import {activityQuery, request, type Activity, type Conversion} from './api';
@@ -103,7 +105,13 @@ function ConversionProgress({conversion}: {conversion: Conversion}) {
           formatValueLabel={() => `${Math.floor(progress * 100)}%${eta}`}
         />
       </div>
-      <Button label={is_stopping ? 'Stopping…' : 'Stop'} size="sm" isDisabled={is_stopping} onClick={() => setIsAsking(true)} />
+      <Button
+        label={is_stopping ? 'Stopping…' : 'Stop'}
+        size="sm"
+        icon={<Icon icon={Square} size="sm" />}
+        isDisabled={is_stopping}
+        onClick={() => setIsAsking(true)}
+      />
       {isAsking && (
         <ConfirmDialog
           title="Stop converting"
@@ -111,6 +119,7 @@ function ConversionProgress({conversion}: {conversion: Conversion}) {
           subject="The progress of the current DVD will be lost."
           warning="Its folder is kept, and so are the DVDs that were not started yet."
           actionLabel="Stop"
+          actionIcon={Square}
           onClose={() => setIsAsking(false)}
           onConfirm={() =>
             run(async () => {

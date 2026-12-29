@@ -4,11 +4,13 @@ import {Card} from '@astryxdesign/core/Card';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack} from '@astryxdesign/core/HStack';
+import {Icon} from '@astryxdesign/core/Icon';
 import {Layout, LayoutContent, LayoutFooter} from '@astryxdesign/core/Layout';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Text} from '@astryxdesign/core/Text';
 import {useToast} from '@astryxdesign/core/Toast';
 import {VStack} from '@astryxdesign/core/VStack';
+import {RotateCw, Trash2, X, type LucideIcon} from 'lucide-react';
 import {useCallback, useEffect, useState, type ReactNode} from 'react';
 
 import {request} from './api';
@@ -93,7 +95,11 @@ export function Working({title, detail, value, max}: {title: string; detail?: st
 export function LoadError({title, error, onRetry}: {title: string; error: unknown; onRetry: () => void}) {
   return (
     <Centered>
-      <EmptyState title={title} description={errorMessage(error)} actions={<Button label="Try again" onClick={onRetry} />} />
+      <EmptyState
+        title={title}
+        description={errorMessage(error)}
+        actions={<Button label="Try again" icon={<Icon icon={RotateCw} size="sm" />} onClick={onRetry} />}
+      />
     </Centered>
   );
 }
@@ -104,12 +110,22 @@ interface ConfirmDialogProps {
   subject: string;
   warning: string;
   actionLabel?: string;
+  actionIcon?: LucideIcon;
   onClose: () => void;
   onConfirm: () => Promise<unknown>;
 }
 
 /** Asks before anything is deleted. The title has focus, so pressing enter by accident does nothing. */
-export function ConfirmDialog({title, message, subject, warning, actionLabel = 'Delete', onClose, onConfirm}: ConfirmDialogProps) {
+export function ConfirmDialog({
+  title,
+  message,
+  subject,
+  warning,
+  actionLabel = 'Delete',
+  actionIcon = Trash2,
+  onClose,
+  onConfirm,
+}: ConfirmDialogProps) {
   return (
     <Dialog isOpen onOpenChange={onClose} width={520} purpose="form">
       <Layout
@@ -131,10 +147,11 @@ export function ConfirmDialog({title, message, subject, warning, actionLabel = '
         footer={
           <LayoutFooter>
             <HStack gap={2} hAlign="end">
-              <Button label="Cancel" onClick={onClose} />
+              <Button label="Cancel" icon={<Icon icon={X} size="sm" />} onClick={onClose} />
               <Button
                 label={actionLabel}
                 variant="destructive"
+                icon={<Icon icon={actionIcon} size="sm" />}
                 clickAction={async () => {
                   await onConfirm();
                   onClose();

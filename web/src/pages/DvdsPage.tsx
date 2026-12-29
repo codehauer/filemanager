@@ -3,9 +3,11 @@ import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {Icon} from '@astryxdesign/core/Icon';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Text} from '@astryxdesign/core/Text';
 import {VStack} from '@astryxdesign/core/VStack';
+import {Clapperboard, Film, ListVideo, RefreshCw} from 'lucide-react';
 import {useState} from 'react';
 
 import {activityQuery, request, type Dvd, type Dvds} from '../api';
@@ -75,7 +77,7 @@ function DvdSelection() {
         <EmptyState
           title="No DVDs found"
           description="Folders with a VIDEO_TS folder are listed here, to convert them to mp4 files."
-          actions={<Button label="Search again" onClick={searchAgain} />}
+          actions={<Button label="Search again" icon={<Icon icon={RefreshCw} size="sm" />} onClick={searchAgain} />}
         />
       </Centered>
     );
@@ -102,7 +104,13 @@ function DvdSelection() {
             onChange={() => setSelection(new Set(isAllSelected ? [] : convertible.map(dvd => dvd.path)))}
           />
           <span style={{marginInlineStart: 'auto'}}>
-            <Button label="Convert selected…" variant="primary" isDisabled={!selected.length} onClick={() => setIsAsking(true)} />
+            <Button
+              label="Convert selected…"
+              variant="primary"
+              icon={<Icon icon={Clapperboard} size="sm" />}
+              isDisabled={!selected.length}
+              onClick={() => setIsAsking(true)}
+            />
           </span>
         </div>
         <div className="scroll">
@@ -132,6 +140,7 @@ function DvdSelection() {
             .filter(Boolean)
             .join('\n\n')}
           actionLabel="Convert"
+          actionIcon={Clapperboard}
           onClose={() => setIsAsking(false)}
           onConfirm={() =>
             run(async () => {
@@ -185,8 +194,8 @@ function DvdRow({dvd, isSelected, hasAllTitles, onSelect, onToggleTitles}: DvdRo
             value={hasAllTitles ? 'all' : 'main'}
             onChange={value => (value === 'all') !== hasAllTitles && onToggleTitles()}
           >
-            <SegmentedControlItem value="main" label="Main title" />
-            <SegmentedControlItem value="all" label={`All ${dvd.title_count} titles`} />
+            <SegmentedControlItem value="main" label="Main title" icon={<Icon icon={Film} size="sm" />} />
+            <SegmentedControlItem value="all" label={`All ${dvd.title_count} titles`} icon={<Icon icon={ListVideo} size="sm" />} />
           </SegmentedControl>
         </span>
       )}

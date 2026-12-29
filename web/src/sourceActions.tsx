@@ -1,6 +1,7 @@
 import {useQueryClient} from '@tanstack/react-query';
 import {useNavigate} from '@tanstack/react-router';
 import {MoreMenu} from '@astryxdesign/core/MoreMenu';
+import {RotateCcw, ScanText, Trash2} from 'lucide-react';
 import {useState} from 'react';
 
 import {activityQuery, request, sourcesQuery, useIndexProgress, type Source} from './api';
@@ -71,12 +72,24 @@ export function SourceMenu({source}: {source: Source}) {
         items={[
           {
             label: source.ocr_enabled ? 'Turn OCR off' : 'Turn OCR on',
+            icon: ScanText,
             isDisabled: isIndexing,
             onClick: () => void changeOcr(source, !source.ocr_enabled),
           },
-          {label: 'Reset index…', isDisabled: isIndexing || source.file_count === 0, onClick: () => setAsking('reset')},
+          {
+            label: 'Reset index…',
+            icon: RotateCcw,
+            isDisabled: isIndexing || source.file_count === 0,
+            onClick: () => setAsking('reset'),
+          },
           {type: 'divider'},
-          {label: 'Delete source…', variant: 'destructive', isDisabled: isIndexing, onClick: () => setAsking('delete')},
+          {
+            label: 'Delete source…',
+            icon: Trash2,
+            variant: 'destructive',
+            isDisabled: isIndexing,
+            onClick: () => setAsking('delete'),
+          },
         ]}
       />
       {asking === 'reset' && (
@@ -86,6 +99,7 @@ export function SourceMenu({source}: {source: Source}) {
           subject={subject}
           warning="The source and the files on disk are kept. Indexing it again can take a while."
           actionLabel="Reset"
+          actionIcon={RotateCcw}
           onClose={() => setAsking(undefined)}
           onConfirm={reset}
         />

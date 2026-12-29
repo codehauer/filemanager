@@ -10,7 +10,7 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {VStack} from '@astryxdesign/core/VStack';
-import {CornerLeftUp, Folder, House} from 'lucide-react';
+import {Check, CornerLeftUp, Folder, FolderOpen, House, Plus, Save, X, type LucideIcon} from 'lucide-react';
 import {useState, type ReactNode} from 'react';
 
 import {request, sourcesQuery, type FolderListing, type Settings, type Source} from './api';
@@ -20,13 +20,14 @@ interface FormDialogProps {
   title: string;
   subtitle?: string;
   submitLabel: string;
+  submitIcon: LucideIcon;
   error: string | undefined;
   children: ReactNode;
   onClose: () => void;
   onSubmit: () => Promise<void>;
 }
 
-function FormDialog({title, subtitle, submitLabel, error, children, onClose, onSubmit}: FormDialogProps) {
+function FormDialog({title, subtitle, submitLabel, submitIcon, error, children, onClose, onSubmit}: FormDialogProps) {
   return (
     <Dialog isOpen onOpenChange={onClose} width={560} purpose="form">
       <Layout
@@ -47,8 +48,8 @@ function FormDialog({title, subtitle, submitLabel, error, children, onClose, onS
         footer={
           <LayoutFooter>
             <HStack gap={2} hAlign="end">
-              <Button label="Cancel" onClick={onClose} />
-              <Button label={submitLabel} variant="primary" clickAction={onSubmit} />
+              <Button label="Cancel" icon={<Icon icon={X} size="sm" />} onClick={onClose} />
+              <Button label={submitLabel} variant="primary" icon={<Icon icon={submitIcon} size="sm" />} clickAction={onSubmit} />
             </HStack>
           </LayoutFooter>
         }
@@ -95,6 +96,7 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
         title="Add source"
         subtitle="A source is a folder whose files get indexed."
         submitLabel="Add source"
+        submitIcon={Plus}
         error={error}
         onClose={onClose}
         onSubmit={submit}
@@ -103,7 +105,7 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
           <div className="grow">
             <TextInput label="Folder" placeholder="e.g. ~/Downloads" value={path} onChange={setPath} onEnter={() => void submit()} />
           </div>
-          <Button label="Browse…" onClick={() => setIsBrowsing(true)} />
+          <Button label="Browse…" icon={<Icon icon={FolderOpen} size="sm" />} onClick={() => setIsBrowsing(true)} />
         </HStack>
         <TextInput
           label="Name"
@@ -183,10 +185,11 @@ function FolderDialog({start, onClose, onChoose}: {start: string; onClose: () =>
         footer={
           <LayoutFooter>
             <HStack gap={2} hAlign="end">
-              <Button label="Cancel" onClick={onClose} />
+              <Button label="Cancel" icon={<Icon icon={X} size="sm" />} onClick={onClose} />
               <Button
                 label="Choose this folder"
                 variant="primary"
+                icon={<Icon icon={Check} size="sm" />}
                 isDisabled={!data || !!error}
                 onClick={() => data && onChoose(data.path)}
               />
@@ -233,6 +236,7 @@ export function SettingsDialog({onClose}: {onClose: () => void}) {
       title="Settings"
       subtitle="Get a notification on your phone when indexing finishes. Subscribe to the same topic in the ntfy app."
       submitLabel="Save"
+      submitIcon={Save}
       error={saveError ?? (error ? errorMessage(error) : undefined)}
       onClose={onClose}
       onSubmit={save}
