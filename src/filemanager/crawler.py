@@ -7,7 +7,7 @@ import stat
 from sqlite3 import Connection
 
 from filemanager.database import add_file, delete_files_by_path, get_file_paths
-from filemanager.entities import File, Source
+from filemanager.entities import File, IndexResult, Source
 from filemanager.ocr import get_image_text, is_image
 from filemanager.pdf import get_pdf_text, is_pdf
 
@@ -74,7 +74,7 @@ def is_missing(path: str) -> bool:
     except OSError:
         return False
 
-def index_files(connection: Connection, source: Source, on_progress: ProgressCallback | None = None) -> None:
+def index_files(connection: Connection, source: Source, on_progress: ProgressCallback | None = None) -> IndexResult:
     """
     Adds new files of a source to the index and removes the ones that no longer exist on disk.
 
@@ -105,9 +105,13 @@ def index_files(connection: Connection, source: Source, on_progress: ProgressCal
 
     # The workers only read files. All database writes happen here, because a sqlite3 connection
     # can only be used in the thread that created it.
+    result = IndexResult(added_files=0, added_bytes=0, removed_files=len(missing_paths))
     with connection:
         for file in read_files(new_paths, source):
             add_file(connection, file)
+            result.added_files += 1
+            result.added_bytes += file.size_bytes
             done += 1
             if on_progress is not None:
                 on_progress(done, total)
+    return result

@@ -1,6 +1,6 @@
 from dataclasses import replace
 from sqlite3 import Connection
-from filemanager.entities import File, SearchResult, Source
+from filemanager.entities import DEFAULT_NTFY_SERVER, File, NtfySettings, SearchResult, Source
 from filemanager.search import create_snippet, parse_search, to_fts_query
 
 statements = [
@@ -24,6 +24,12 @@ statements = [
     """,
     """
     CREATE INDEX IF NOT EXISTS files_source_path ON files (source_id, path)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
     """,
 ]
 
@@ -80,6 +86,30 @@ def add_missing_column(connection: Connection, table: str, column: str, definiti
     columns = [row[1] for row in cursor.execute(f"PRAGMA table_info({table})")]
     if column not in columns:
         cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+def get_ntfy_settings(connection: Connection) -> NtfySettings:
+    rows: list[tuple[str, str]] = connection.execute("SELECT key, value FROM settings").fetchall()
+    values = dict(rows)
+    return NtfySettings(
+        topic=values.get("ntfy_topic", ""),
+        server_url=values.get("ntfy_server_url", DEFAULT_NTFY_SERVER),
+    )
+
+def save_ntfy_settings(connection: Connection, settings: NtfySettings) -> None:
+    with connection:
+        connection.executemany(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            [("ntfy_topic", settings.topic), ("ntfy_server_url", settings.server_url)],
+        )
+
+def get_source_totals(connection: Connection, source: Source) -> tuple[int, int]:
+    """Returns the number of indexed files of a source and their total size in bytes."""
+    cursor = connection.execute("SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM files WHERE source_id = ?", (source.id,))
+    return cursor.fetchone()
+
+def get_file_sizes(connection: Connection, source: Source) -> list[tuple[str, int]]:
+    """Returns the path and size in bytes of all indexed files of a source."""
+    return connection.execute("SELECT path, size_bytes FROM files WHERE source_id = ?", (source.id,)).fetchall()
 
 def get_file_paths(connection: Connection, source_id: int) -> set[str]:
     """Returns the paths of all indexed files of a source."""
@@ -183,6 +213,28 @@ def find_duplicates(connection: Connection, source: Source) -> list[File]:
          ORDER BY size_bytes DESC, hash, path""", (source.id, source.id))
     rows = cursor.fetchall()
     return list(map(lambda s: File(s[0], s[1], s[2],s[3],s[4],s[5]), rows))
+
+def find_shared_files(connection: Connection, first: Source, second: Source) -> list[File]:
+    """
+    Returns the files of both sources whose size and hash occur in each of the two sources,
+    ordered so that duplicates are next to each other.
+    """
+    cursor = connection.execute(
+        """
+        SELECT id, source_id, path, size_bytes, hash, text_content
+        FROM files
+        WHERE source_id IN (:first, :second)
+          AND (size_bytes, hash) IN (
+              SELECT size_bytes, hash FROM files WHERE source_id = :first
+              INTERSECT
+              SELECT size_bytes, hash FROM files WHERE source_id = :second
+          )
+        ORDER BY size_bytes DESC, hash, source_id, path
+        """,
+        {"first": first.id, "second": second.id},
+    )
+    rows: list[tuple[int, int, str, int, str, str | None]] = cursor.fetchall()
+    return [File(*row) for row in rows]
 
 def has_text(connection: Connection, source: Source) -> bool:
     """Whether any file of a source has text that can be searched."""

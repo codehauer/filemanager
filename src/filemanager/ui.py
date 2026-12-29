@@ -5,6 +5,7 @@ from pathlib import Path
 from sqlite3 import Connection, Error as DatabaseError, connect
 from typing import cast
 
+from rich.cells import cell_len, set_cell_size
 from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
@@ -16,28 +17,17 @@ from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, 
 from textual.widgets.option_list import Option
 from textual_fspicker import SelectDirectory
 
-from filemanager.crawler import index_files
-from filemanager.database import add_source, create_tables, delete_source, get_files, get_sources, has_text, reset_source, search_files, set_source_ocr
-from filemanager.entities import File, SearchResult, Source
-from filemanager.tasks import find_file_duplicates, remove_file, show_in_file_manager
+from filemanager.crawler import MAX_FILE_SIZE, index_files
+from filemanager.database import add_source, create_tables, delete_source, get_files, get_ntfy_settings, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
+from filemanager.entities import DEFAULT_NTFY_SERVER, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
+from filemanager.formatting import format_size, plural
+from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
+from filemanager.tasks import find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, has_other_copy, remove_file, show_in_file_manager, sources_overlap, summarize_indexing
 
 
 THEME = "tokyo-night"
 
 MAX_SEARCH_RESULTS = 100
-
-
-def format_size(size_bytes: int) -> str:
-    size = float(size_bytes)
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if size < 1024 or unit == "TB":
-            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024
-    raise AssertionError("unreachable")
-
-
-def plural(count: int, word: str) -> str:
-    return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
 
 class StatCard(Vertical):
@@ -213,6 +203,95 @@ class AddSourceScreen(ModalScreen[Source | None]):
         self.query_one("#add", Button).focus()
 
 
+class SettingsScreen(ModalScreen[NtfySettings | None]):
+    """Dialog for changing the settings. Returns the new (unsaved) settings, or None when cancelled."""
+
+    DEFAULT_CSS = """
+    SettingsScreen {
+        align: center middle;
+        background: $background 60%;
+    }
+
+    #dialog {
+        width: 72;
+        height: auto;
+        padding: 1 3;
+        border: round $accent;
+        border-title-color: $accent;
+        border-title-style: bold;
+        background: $surface;
+    }
+
+    .hint {
+        color: $text-muted;
+        width: 1fr;
+    }
+
+    .field-label {
+        text-style: bold;
+        margin-top: 1;
+    }
+
+    #error {
+        color: $error;
+        width: 1fr;
+        height: auto;
+        margin-top: 1;
+    }
+
+    #buttons {
+        height: auto;
+        align-horizontal: right;
+        margin-top: 1;
+    }
+
+    #buttons Button {
+        margin-left: 2;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, settings: NtfySettings) -> None:
+        super().__init__()
+        self._settings = settings
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog") as dialog:
+            dialog.border_title = "⚙ Settings"
+            yield Label("Get a notification on your phone when indexing finishes. Subscribe to the same topic in the ntfy app.", classes="hint")
+            yield Label("ntfy topic", classes="field-label")
+            yield Input(self._settings.topic, placeholder="Leave empty to turn notifications off", id="topic")
+            yield Label("On public servers, anyone who knows the topic can read it, so choose a name that is hard to guess.", classes="hint")
+            yield Label("ntfy server URL", classes="field-label")
+            yield Input(self._settings.server_url, placeholder=DEFAULT_NTFY_SERVER, id="server-url")
+            yield Label(f"Leave empty to use {DEFAULT_NTFY_SERVER}.", classes="hint")
+            yield Label("", id="error", markup=False)
+            with Horizontal(id="buttons"):
+                yield Button("Cancel", variant="default", id="cancel")
+                yield Button("Save", variant="primary", id="save")
+
+    @on(Button.Pressed, "#save")
+    @on(Input.Submitted)
+    def submit(self) -> None:
+        topic = self.query_one("#topic", Input).value.strip()
+        server_url = self.query_one("#server-url", Input).value.strip().rstrip("/") or DEFAULT_NTFY_SERVER
+        error = self.query_one("#error", Label)
+
+        if topic and not is_valid_topic(topic):
+            error.update("✖ A topic can only have letters, digits, - and _, and at most 64 of them.")
+            return
+        if not is_valid_server_url(server_url):
+            error.update("✖ Please enter a server URL like https://ntfy.example.com, without the topic.")
+            return
+
+        self.dismiss(NtfySettings(topic=topic, server_url=server_url))
+
+    @on(Button.Pressed, "#cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class ConfirmDeleteScreen(ModalScreen[bool]):
     """Asks whether something should really be deleted. Returns True to delete."""
 
@@ -288,8 +367,72 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ChooseSourceScreen(ModalScreen[Source | None]):
+    """Asks which source to compare another one with. Returns the chosen source, or None when cancelled."""
+
+    DEFAULT_CSS = """
+    ChooseSourceScreen {
+        align: center middle;
+        background: $background 60%;
+    }
+
+    #dialog {
+        width: 72;
+        height: auto;
+        padding: 1 3;
+        border: round $accent;
+        border-title-color: $accent;
+        border-title-style: bold;
+        border-subtitle-color: $text-muted;
+        background: $surface;
+    }
+
+    #choices {
+        height: auto;
+        max-height: 16;
+        margin-top: 1;
+        border: none;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, source: Source, choices: list[tuple[Source, str | None]]) -> None:
+        """Takes the other sources, each with the reason why it cannot be chosen or None if it can."""
+        super().__init__()
+        self._source = source
+        self._choices = choices
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog") as dialog:
+            dialog.border_title = "⇄ Compare sources"
+            dialog.border_subtitle = "enter compare · esc cancel"
+            yield Label(f"Find files of {self._source.name} that also exist in:", markup=False)
+            yield OptionList(
+                *(Option(self._choice_label(source, reason), disabled=reason is not None) for source, reason in self._choices),
+                id="choices",
+            )
+
+    def _choice_label(self, source: Source, reason: str | None) -> Text:
+        label = Text.assemble((source.name, "bold"), (f"  {source.path}", "dim"))
+        if reason is not None:
+            label.append(f"  ({reason})", "italic yellow")
+        return label
+
+    @on(OptionList.OptionSelected, "#choices")
+    def _chosen(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self._choices[event.option_index][0])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class DuplicatesScreen(Screen[None]):
-    """Lists the groups of duplicated files within a source and allows deleting single copies."""
+    """
+    Lists groups of duplicated files and allows deleting single copies.
+
+    Shows either the duplicates within one source or, if there are several, the files that exist in all of them.
+    """
 
     DEFAULT_CSS = """
     #stats {
@@ -317,11 +460,13 @@ class DuplicatesScreen(Screen[None]):
         Binding("delete,x", "delete_file", "Delete file"),
     ]
 
-    def __init__(self, connection: Connection, source: Source, groups: list[list[File]]) -> None:
+    def __init__(self, connection: Connection, sources: list[Source], groups: list[list[File]]) -> None:
         super().__init__()
         self._connection = connection
-        self._source = source
+        self._sources = {source.id: source for source in sources}
         self._groups = groups
+        names = " and ".join(source.name for source in sources)
+        self._scope = f"in {names}" if len(sources) == 1 else f"across {names}"
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -331,7 +476,7 @@ class DuplicatesScreen(Screen[None]):
             yield StatCard("Could be freed", id="stat-wasted")
 
         with Container(id="duplicates-panel") as panel:
-            panel.border_title = f"⧉ Duplicates in {self._source.name}"
+            panel.border_title = f"⧉ Duplicates {self._scope}"
             panel.border_subtitle = "biggest savings first · x delete file"
 
             tree = Tree[File | None]("Duplicates", id="duplicates")
@@ -341,16 +486,20 @@ class DuplicatesScreen(Screen[None]):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.sub_title = f"Duplicates in {self._source.name}"
+        self.sub_title = f"Duplicates {self._scope}"
         self._rebuild()
 
     def _tree(self) -> Tree[File | None]:
         return cast(Tree[File | None], self.query_one("#duplicates", Tree))
 
+    def _is_duplicate_group(self, group: list[File]) -> bool:
+        """Whether a group still has several copies and, when comparing sources, one in each of them."""
+        return len(group) > 1 and len({file.source_id for file in group}) == len(self._sources)
+
     def _rebuild(self) -> None:
         """Redraws the tree and the stat cards from self._groups, keeping the cursor at about the same line."""
         self._groups = sorted(
-            (group for group in self._groups if len(group) > 1),
+            (group for group in self._groups if self._is_duplicate_group(group)),
             key=lambda group: group[0].size_bytes * (len(group) - 1),
             reverse=True,
         )
@@ -358,7 +507,7 @@ class DuplicatesScreen(Screen[None]):
         tree = self._tree()
         cursor_line = tree.cursor_line
         tree.clear()
-        source_path = Path(self._source.path)
+        name_width = max(cell_len(source.name) for source in self._sources.values())
 
         for group in self._groups:
             size = group[0].size_bytes
@@ -373,10 +522,15 @@ class DuplicatesScreen(Screen[None]):
             node = tree.root.add(label, expand=True)
 
             for file in group:
+                source = self._sources[file.source_id]
+                source_path = Path(source.path)
                 path = Path(file.path)
                 shown = path.relative_to(source_path) if path.is_relative_to(source_path) else path
                 folder = "" if str(shown.parent) == "." else f"{shown.parent}/"
-                node.add_leaf(Text.assemble((folder, "dim"), (shown.name, "bold")), data=file)
+                leaf = Text.assemble((folder, "dim"), (shown.name, "bold"))
+                if len(self._sources) > 1:
+                    leaf = Text.assemble((set_cell_size(source.name, name_width), "green"), "  ", leaf)
+                node.add_leaf(leaf, data=file)
 
         if cursor_line >= 0:
             self.call_after_refresh(lambda: setattr(tree, "cursor_line", min(cursor_line, tree.last_line)))
@@ -409,7 +563,15 @@ class DuplicatesScreen(Screen[None]):
         self.app.push_screen(dialog, on_answer)  # pyright: ignore[reportUnknownMemberType]
 
     def _delete(self, file: File) -> None:
+        group = next(group for group in self._groups if any(other.id == file.id for other in group))
         try:
+            if not has_other_copy(file, [other for other in group if other.id != file.id]):
+                self.notify(
+                    "No identical copy was found on disk, so the file was kept. Index again to update the list.",
+                    title="Not deleted",
+                    severity="warning",
+                )
+                return
             remove_file(self._connection, file)
         except OSError as error:
             self.notify(str(error), title="Could not delete file", severity="error")
@@ -420,8 +582,88 @@ class DuplicatesScreen(Screen[None]):
         self.notify(f"Freed {format_size(file.size_bytes)}", title=f"Deleted {Path(file.path).name}")
 
         if not self._groups:
-            self.notify(f"No duplicates left in {self._source.name}.", title="All clean ✔")
+            self.notify(f"No duplicates left {self._scope}.", title="All clean ✔")
             self.dismiss(None)
+
+
+class StatisticsScreen(Screen[None]):
+    """Shows how many files of each type, like pictures or videos, a source has."""
+
+    DEFAULT_CSS = """
+    StatisticsScreen #stats {
+        height: auto;
+        margin: 1 1 0 1;
+    }
+
+    #types-panel {
+        height: 1fr;
+        margin: 1 2;
+        border: round $primary;
+        border-title-color: $accent;
+        border-title-style: bold;
+        border-subtitle-color: $text-muted;
+    }
+
+    #types {
+        height: 1fr;
+        background: transparent;
+    }
+    """
+
+    BINDINGS = [Binding("escape,t", "back", "Back")]
+
+    BAR_WIDTH = 20
+    SHOWN_SUFFIXES = 4
+
+    def __init__(self, source: Source, stats: list[FileTypeStats]) -> None:
+        super().__init__()
+        self._source = source
+        self._stats = stats
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        with Horizontal(id="stats"):
+            yield StatCard("Files indexed", id="stat-files")
+            yield StatCard("Total size", id="stat-size")
+            yield StatCard("File types", id="stat-types")
+
+        with Container(id="types-panel") as panel:
+            panel.border_title = Text(f"▦ File types in {self._source.name}")
+            panel.border_subtitle = f"files over {format_size(MAX_FILE_SIZE)} are not indexed"
+            yield DataTable[Text](id="types", cursor_type="row", zebra_stripes=True)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.sub_title = f"Statistics of {self._source.name}"
+        total_files = sum(stats.file_count for stats in self._stats)
+        self.query_one("#stat-files", StatCard).set_value(f"{total_files:,}")
+        self.query_one("#stat-size", StatCard).set_value(format_size(sum(stats.size_bytes for stats in self._stats)))
+        self.query_one("#stat-types", StatCard).set_value(str(len(self._stats)))
+
+        table = cast(DataTable[Text], self.query_one("#types", DataTable))
+        table.add_columns("Type", Text("Files", justify="right"), Text("Size", justify="right"), "Share of files", "Extensions")
+        for stats in self._stats:
+            table.add_row(
+                Text(stats.name, style="bold"),
+                Text(f"{stats.file_count:,}", style="green", justify="right"),
+                Text(format_size(stats.size_bytes), style="cyan", justify="right"),
+                self._share_cell(stats.file_count / total_files),
+                self._suffixes_cell(stats),
+            )
+
+    def _share_cell(self, share: float) -> Text:
+        filled = max(1, round(share * self.BAR_WIDTH))
+        percent = "<1%" if share < 0.01 else f"{share:.0%}"
+        return Text.assemble(("█" * filled, "magenta"), ("░" * (self.BAR_WIDTH - filled), "dim"), f" {percent:>4}")
+
+    def _suffixes_cell(self, stats: FileTypeStats) -> Text:
+        parts = [f"{suffix or 'none'} {count:,}" for suffix, count in stats.suffixes.most_common(self.SHOWN_SUFFIXES)]
+        if len(stats.suffixes) > self.SHOWN_SUFFIXES:
+            parts.append("…")
+        return Text(" · ".join(parts), style="dim")
+
+    def action_back(self) -> None:
+        self.dismiss(None)
 
 
 class SearchScreen(Screen[None]):
@@ -650,10 +892,13 @@ class FileManagerApp(App[None]):
         Binding("a", "add_source", "Add source"),
         Binding("i", "index_source", "(Re)index"),
         Binding("d", "show_duplicates", "Duplicates"),
+        Binding("c", "compare_sources", "Compare"),
+        Binding("t", "show_statistics", "Statistics"),
         Binding("s,slash", "search", "Search"),
         Binding("o", "toggle_ocr", "OCR on/off"),
         Binding("r", "reset_source", "Reset index"),
         Binding("x,delete", "delete_source", "Delete source"),
+        Binding("comma", "settings", "Settings"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -676,7 +921,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates · s search · o OCR · r reset · x delete"
+            panel.border_subtitle = "a add · i index · d duplicates · c compare · t statistics · s search · o OCR · r reset · x delete · , settings"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(
@@ -877,6 +1122,26 @@ class FileManagerApp(App[None]):
         self.refresh_sources()
         self.notify("The files on disk were kept.", title=f"Deleted {source.name}")
 
+    # Settings
+
+    def action_settings(self) -> None:
+        self.push_screen(SettingsScreen(get_ntfy_settings(self._connection)), self._on_settings_entered)
+
+    def _on_settings_entered(self, settings: NtfySettings | None) -> None:
+        if settings is None:
+            return
+        try:
+            save_ntfy_settings(self._connection, settings)
+        except DatabaseError as error:
+            self.notify(str(error), title="Could not save settings", severity="error")
+            return
+
+        if settings.topic:
+            message = f"Finished indexing is sent to {settings.topic} on {settings.server_url}."
+        else:
+            message = "Phone notifications are turned off."
+        self.notify(message, title="Settings saved", markup=False)
+
     # (Re)indexing a source
 
     def action_index_source(self) -> None:
@@ -898,6 +1163,8 @@ class FileManagerApp(App[None]):
     @work(thread=True)
     def index_source(self, source: Source) -> None:
         """Runs in a background thread so the UI stays responsive while indexing."""
+        started = time.monotonic()
+        summary: IndexSummary | None = None
         try:
             # A sqlite3 connection can only be used in the thread that created it,
             # so this thread opens its own connection instead of reusing the UI's.
@@ -912,11 +1179,27 @@ class FileManagerApp(App[None]):
                     self.call_from_thread(self._indexing_progress, source, done, total)
 
             with closing(connect(self._database_path)) as connection:
-                index_files(connection, source, on_progress)
+                result = index_files(connection, source, on_progress)
+                seconds = time.monotonic() - started
+                # Read only now, so that changes made while indexing apply.
+                settings = get_ntfy_settings(connection)
+                if settings.topic:
+                    summary = summarize_indexing(connection, source, result, seconds)
         except Exception as error:
             self.call_from_thread(self._indexing_finished, source, error)
         else:
             self.call_from_thread(self._indexing_finished, source, None)
+            if summary is not None:
+                self._send_notification(settings, source, summary)
+
+    def _send_notification(self, settings: NtfySettings, source: Source, summary: IndexSummary) -> None:
+        """Runs in the indexing thread, since the server can take a while to answer."""
+        try:
+            send_index_notification(settings, source, summary)
+        except OSError as error:
+            self.call_from_thread(
+                self.notify, str(error), title="Could not send phone notification", severity="error", markup=False
+            )
 
     def _indexing_progress(self, source: Source, done: int, total: int) -> None:
         if source.id is None or source.id not in self._indexing:
@@ -958,7 +1241,72 @@ class FileManagerApp(App[None]):
             return
 
         # Refresh the file counts once the screen is closed, since files may have been deleted there.
-        self.push_screen(DuplicatesScreen(self._connection, source, groups), lambda _: self.refresh_sources())
+        self.push_screen(DuplicatesScreen(self._connection, [source], groups), lambda _: self.refresh_sources())
+
+    # Showing statistics
+
+    def action_show_statistics(self) -> None:
+        source = self._selected_source()
+        if source is None or source.id is None:
+            self.notify("Add or select a source first.", severity="warning")
+            return
+        if source.id in self._indexing:
+            self.notify(f"{source.name} is still being indexed, try again when it is done.", severity="warning")
+            return
+
+        stats = get_file_type_stats(self._connection, source)
+        if not stats:
+            self.notify(f"{source.name} has no indexed files. Press i to index it.", severity="warning")
+            return
+        self.push_screen(StatisticsScreen(source, stats))
+
+    # Comparing two sources
+
+    def action_compare_sources(self) -> None:
+        source = self._selected_source()
+        if source is None or source.id is None:
+            self.notify("Add or select a source first.", severity="warning")
+            return
+        if source.id in self._indexing:
+            self.notify(f"{source.name} is still being indexed, try again when it is done.", severity="warning")
+            return
+        if self._source_stats(source).file_count == 0:
+            self.notify(f"{source.name} has no indexed files. Press i to index it.", severity="warning")
+            return
+
+        others = [other for other in self.load_sources() if other.id != source.id]
+        if not others:
+            self.notify("Add a second source to compare this one with.", severity="warning")
+            return
+
+        def on_chosen(other: Source | None) -> None:
+            if other is not None:
+                self._compare_sources(source, other)
+
+        choices = [(other, self._reason_not_comparable(source, other)) for other in others]
+        self.push_screen(ChooseSourceScreen(source, choices), on_chosen)
+
+    def _reason_not_comparable(self, source: Source, other: Source) -> str | None:
+        if other.id in self._indexing:
+            return "being indexed"
+        if self._source_stats(other).file_count == 0:
+            return "not indexed"
+        if sources_overlap(source, other):
+            return "folders overlap"
+        return None
+
+    def _compare_sources(self, first: Source, second: Source) -> None:
+        try:
+            groups = find_cross_source_duplicates(self._connection, first, second)
+        except (DatabaseError, ValueError) as error:
+            self.notify(str(error), title="Could not compare sources", severity="error")
+            return
+        if not groups:
+            self.notify(f"{first.name} and {second.name} have no files in common.", title="All clean ✔")
+            return
+
+        # Refresh the file counts once the screen is closed, since files may have been deleted there.
+        self.push_screen(DuplicatesScreen(self._connection, [first, second], groups), lambda _: self.refresh_sources())
 
     # Searching
 

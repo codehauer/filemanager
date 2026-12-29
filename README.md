@@ -12,6 +12,9 @@ Built with [Textual](https://textual.textualize.io/).
 - **PDF text**: text in PDF files is extracted with [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) while indexing and stored with the file.
 - **Full text search**: search the text of the PDFs and images in a source while typing, with highlighted matches.
 - **Duplicate detection**: files count as duplicates when they have the same size and SHA-256 hash.
+- **Cross source deduplication**: compare two sources to find files that exist in both, and delete the copies you do not need.
+- **Statistics**: see how many pictures, videos, PDFs, text documents and other file types a source has, and how much space they take.
+- **Phone notifications**: get a push notification through [ntfy](https://ntfy.sh) when indexing finishes.
 - **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
 
@@ -44,7 +47,18 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 2. Select the source in the table and press `i` to index it. The progress appears at the bottom of the screen.
 3. Press `d` to open the duplicates of the selected source.
 4. In the duplicates view, move to a file and press `x` (or `Del`) to delete it. Confirm with `y`.
-5. Press `s` to search the text of the files in the selected source. Press `Enter` on a result to show it in your file manager.
+5. Press `c` to compare the selected source with another one. Both have to be indexed. Files that exist in both are listed with the name of their source and can be deleted the same way.
+6. Press `s` to search the text of the files in the selected source. Press `Enter` on a result to show it in your file manager.
+7. Press `t` to see how many files of each type the selected source has.
+
+### Phone notifications
+
+1. Install the [ntfy app](https://ntfy.sh) on your phone and subscribe to a topic.
+2. Press `,` in filemanager and enter the same topic. To use your own ntfy server instead of `https://ntfy.sh`, change the server URL too.
+
+When indexing finishes, the notification tells you the source, how many files were indexed and their size, how long it took and how many duplicates the source has. If files were removed from the index because they no longer exist on disk, it mentions them too. Nothing is sent when indexing fails.
+
+On public servers like `ntfy.sh`, anyone who knows the topic can read its notifications, including the names of your sources. Choose a topic that is hard to guess. Servers that require a login are not supported. Leave the topic empty to turn notifications off.
 
 ### Key bindings
 
@@ -55,10 +69,13 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 | `a` | Add a source |
 | `i` | Index or re-index the selected source |
 | `d` | Show duplicates in the selected source |
+| `c` | Compare the selected source with another one |
+| `t` | Show the file types in the selected source |
 | `s` / `/` | Search the text of the files in the selected source |
 | `o` | Turn OCR on or off for the selected source |
 | `r` | Reset the index of the selected source |
 | `x` / `Del` | Delete the selected source from the index |
+| `,` | Settings |
 | `q` | Quit |
 
 **Duplicates**
@@ -67,6 +84,12 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 | --- | --- |
 | `x` / `Del` | Delete the selected file |
 | `Esc` | Back to the sources |
+
+**Statistics**
+
+| Key | Action |
+| --- | --- |
+| `Esc` / `t` | Back to the sources |
 
 **Search**
 
@@ -90,33 +113,39 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 - Images (BMP, JPEG, PNG, TIFF, WebP) are also searched for text, unless OCR is turned off for the source. Changing the setting only affects images indexed afterwards. The OCR models are downloaded the first time an image is indexed. Large photos can take many seconds each.
 - Text is also extracted from PDFs, regardless of the OCR setting. Scanned PDFs without a text layer are stored without text.
 - The search uses SQLite's [FTS5](https://www.sqlite.org/fts5.html). A file has to contain all searched words. Words also match longer words that start with them (`rech` finds `Rechnung`), but not ones that only contain them. Case and accents are ignored, and `"quoted phrases"` have to match exactly. The best 100 matches are shown.
-- Files larger than **100 MiB** are skipped.
+- Files larger than **100 MiB** are skipped. They are missing from the statistics too, which mostly affects videos.
+- The statistics tell file types apart by extension only. Unknown extensions and files without one are listed as *Other*.
 - Re-indexing a source adds files whose path is not in the index yet and removes files that no longer exist on disk. Moved or renamed files are removed under their old path and added under the new one. Files whose content was changed outside the app are not noticed.
 - If the source folder itself is missing, for example because a drive is not connected, indexing fails and the index is kept.
-- Duplicates are only searched **within one source**, not across sources.
+- The duplicates view (`d`) searches **within one source**, comparing (`c`) searches **across two sources**. Comparing lists only files that exist in both, with all of their copies. Sources whose folders overlap cannot be compared, because they share the same files on disk.
+- Before a duplicate is deleted, it is compared with the other copies on disk. If no identical copy is left, for example because the index is outdated, the file is kept.
 - Resetting a source removes all of its files from the index, but keeps the source and its settings. Indexing it again then picks up changed files and extracts all text from scratch.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
 - Deleting a file removes it from disk **and** from the index. This cannot be undone.
 
-The database has two tables, plus the search index `files_fts`, which triggers keep in sync with `files`:
+The database has three tables, plus the search index `files_fts`, which triggers keep in sync with `files`:
 
 | Table | Columns |
 | --- | --- |
 | `sources` | `id`, `name`, `path`, `ocr_enabled` |
 | `files` | `id`, `source_id`, `path`, `size_bytes`, `hash`, `text_content` (optional) |
+| `settings` | `key`, `value` |
 
 ## Project structure
 
 ```
 src/filemanager/
-├── entities.py   # File and Source dataclasses
-├── database.py   # SQLite schema and queries
-├── crawler.py    # Walks a source, hashes its files and reads text from images and PDFs
-├── ocr.py        # Reads text from images with PaddleOCR
-├── pdf.py        # Extracts text from PDFs with pypdfium2
-├── search.py     # Parses search input, builds text snippets
-├── tasks.py      # Finds duplicate groups, deletes files
-└── ui.py         # Textual app: screens, dialogs, widgets
+├── entities.py       # File and Source dataclasses
+├── database.py       # SQLite schema and queries
+├── crawler.py        # Walks a source, hashes its files and reads text from images and PDFs
+├── ocr.py            # Reads text from images with PaddleOCR
+├── pdf.py            # Extracts text from PDFs with pypdfium2
+├── notifications.py  # Sends phone notifications with ntfy
+├── filetypes.py      # Sorts files into types by extension
+├── formatting.py     # Formats sizes, counts and durations
+├── search.py         # Parses search input, builds text snippets
+├── tasks.py          # Finds duplicate groups within and across sources, deletes files
+└── ui.py             # Textual app: screens, dialogs, widgets
 ```
 
 ## Development
