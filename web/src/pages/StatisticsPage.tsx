@@ -1,7 +1,25 @@
 import {useQuery} from '@tanstack/react-query';
+import {HStack} from '@astryxdesign/core/HStack';
+import {Icon} from '@astryxdesign/core/Icon';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Text} from '@astryxdesign/core/Text';
+import {
+  AppWindow,
+  Archive,
+  BookOpen,
+  CodeXml,
+  File,
+  FileText,
+  Film,
+  Image,
+  Music,
+  NotebookPen,
+  Presentation,
+  Sheet,
+  SlidersHorizontal,
+  type LucideIcon,
+} from 'lucide-react';
 
 import {request, type Statistics, type TypeStats} from '../api';
 import {LoadError, StatCard} from '../components';
@@ -9,6 +27,23 @@ import {formatCount, formatShare, formatSize, sum} from '../format';
 import {RequiresIndex, useSource} from './SourcePage';
 
 const SHOWN_SUFFIXES = 4;
+
+/** The names are the ones in src/filemanager/filetypes.py. */
+const TYPE_ICONS: Record<string, LucideIcon> = {
+  Pictures: Image,
+  Videos: Film,
+  Audio: Music,
+  PDFs: FileText,
+  'Text documents': NotebookPen,
+  Spreadsheets: Sheet,
+  Presentations: Presentation,
+  'E-books': BookOpen,
+  Archives: Archive,
+  'Source code': CodeXml,
+  'Data and settings': SlidersHorizontal,
+  Programs: AppWindow,
+  Other: File,
+};
 
 type TypeRow = TypeStats & Record<string, unknown>;
 
@@ -35,7 +70,17 @@ function StatisticsView() {
 
   const totalFiles = sum(data.types, type => type.file_count);
   const columns: TableColumn<TypeRow>[] = [
-    {key: 'name', header: 'Type', width: proportional(2), renderCell: type => <Text weight="semibold">{type.name}</Text>},
+    {
+      key: 'name',
+      header: 'Type',
+      width: proportional(2),
+      renderCell: type => (
+        <HStack gap={2} vAlign="center">
+          <Icon icon={TYPE_ICONS[type.name] ?? File} size="sm" color="secondary" />
+          <Text weight="semibold">{type.name}</Text>
+        </HStack>
+      ),
+    },
     {
       key: 'file_count',
       header: 'Files',

@@ -28,6 +28,7 @@ from filemanager.database import add_source, create_tables, delete_source, get_d
 from filemanager.devfolders import GIT_FOLDER, delete_dev_folder, find_dev_folders
 from filemanager.dvd import DvdConverter, find_dvd_folders, is_handbrake_installed, read_dvd
 from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
+from filemanager.filetypes import OTHER
 from filemanager.formatting import format_duration, format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
@@ -38,6 +39,23 @@ from filemanager.web import add_server_arguments, run_server
 THEME = "tokyo-night"
 
 MAX_SEARCH_RESULTS = 100
+
+# Only emojis that all terminals show two cells wide, so that the names stay aligned.
+FILE_TYPE_ICONS = {
+    "Pictures": "📷",
+    "Videos": "🎬",
+    "Audio": "🎵",
+    "PDFs": "📕",
+    "Text documents": "📝",
+    "Spreadsheets": "📊",
+    "Presentations": "📈",
+    "E-books": "📚",
+    "Archives": "📦",
+    "Source code": "💻",
+    "Data and settings": "🔧",
+    "Programs": "🚀",
+    OTHER: "📄",
+}
 
 
 class StatCard(Vertical):
@@ -850,7 +868,7 @@ class StatisticsScreen(Screen[None]):
         table.add_columns("Type", Text("Files", justify="right"), Text("Size", justify="right"), "Share of files", "Extensions")
         for stats in self._stats:
             table.add_row(
-                Text(stats.name, style="bold"),
+                Text(f"{FILE_TYPE_ICONS.get(stats.name, FILE_TYPE_ICONS[OTHER])} {stats.name}", style="bold"),
                 Text(f"{stats.file_count:,}", style="green", justify="right"),
                 Text(format_size(stats.size_bytes), style="cyan", justify="right"),
                 self._share_cell(stats.file_count / total_files),
