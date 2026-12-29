@@ -10,7 +10,7 @@ import subprocess
 from threading import Event
 from typing import Any
 
-from filemanager.crawler import remove_missing_files
+from filemanager.crawler import is_trash_folder, remove_missing_files
 from filemanager.entities import Dvd, DvdTitle, Source
 
 HANDBRAKE = "HandBrakeCLI"
@@ -49,7 +49,7 @@ def is_handbrake_installed() -> bool:
 # Finding DVDs
 
 def find_dvd_folders(source: Source) -> list[Path]:
-    """Returns the folders of a source that contain a VIDEO_TS folder with videos. Symbolic links are not followed."""
+    """Returns the folders of a source that contain a VIDEO_TS folder with videos. Symbolic links and the trash are left out."""
     source_path = Path(source.path)
     if not source_path.is_dir():
         raise FileNotFoundError(f"The folder {source_path} does not exist or is not available.")
@@ -60,7 +60,7 @@ def find_dvd_folders(source: Source) -> list[Path]:
         if video_folder is not None:
             found.append(Path(folder))
             names.remove(video_folder.name)
-        names.sort()
+        names[:] = sorted(name for name in names if not is_trash_folder(name))
     return found
 
 def find_video_folder(folder: Path) -> Path | None:

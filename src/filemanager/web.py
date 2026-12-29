@@ -1,0 +1,606 @@
+"""The web interface: a server for this computer only, with an API and the pages built from the web folder."""
+
+from argparse import ArgumentParser
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, closing, suppress
+import os
+from pathlib import Path
+from sqlite3 import Connection, Error as DatabaseError, connect
+from typing import Annotated, Literal
+import webbrowser
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+import uvicorn
+
+from filemanager.crawler import MAX_FILE_SIZE
+from filemanager.database import (
+    add_source, create_tables, delete_source, get_copies, get_file, get_ntfy_settings, get_source_totals, get_sources,
+    get_totals_by_source, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr,
+)
+from filemanager.dvd import is_handbrake_installed
+from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, NtfySettings, Source
+from filemanager.jobs import ConflictError, Jobs, Message, split_path
+from filemanager.notifications import is_valid_server_url, is_valid_topic
+from filemanager.tasks import (
+    find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, has_other_copy, remove_file,
+    show_in_file_manager, sources_overlap,
+)
+
+PAGES_FOLDER = Path(__file__).parent / "webui"
+DEFAULT_PORT = 8765
+MAX_SEARCH_RESULTS = 100
+
+ALLOWED_HOSTS = {"localhost", "127.0.0.1"}
+REQUIRED_HEADER = "X-Filemanager"
+
+# What the API receives and returns
+
+class SourceData(BaseModel):
+    id: int
+    name: str
+    path: str
+    ocr_enabled: bool
+    file_count: int
+    size_bytes: int
+
+class NewSource(BaseModel):
+    name: str
+    path: str
+    ocr_enabled: bool = True
+
+class OcrSetting(BaseModel):
+    enabled: bool
+
+class IndexProgress(BaseModel):
+    source_id: int
+    source_name: str
+    done: int
+    total: int | None
+
+class ConversionProgress(BaseModel):
+    source_name: str
+    dvd_name: str
+    number: int
+    count: int
+    progress: float
+    eta_seconds: int | None
+    is_stopping: bool
+
+class MessageData(BaseModel):
+    id: int
+    title: str
+    text: str
+    severity: Literal["info", "error"]
+
+class Activity(BaseModel):
+    revision: int
+    indexing: list[IndexProgress]
+    conversion: ConversionProgress | None
+    messages: list[MessageData]
+    notices: list[MessageData]
+
+class ComparableSource(BaseModel):
+    id: int
+    name: str
+    path: str
+    reason: str | None
+    """Why the source cannot be compared, or None if it can."""
+
+class FileData(BaseModel):
+    id: int
+    source_id: int
+    path: str
+    folder: str
+    name: str
+
+class DuplicateGroup(BaseModel):
+    size_bytes: int
+    files: list[FileData]
+
+class Duplicates(BaseModel):
+    total_bytes: int
+    """Size of all files in the sources, not only of the duplicates."""
+    groups: list[DuplicateGroup]
+
+class TypeStats(BaseModel):
+    name: str
+    file_count: int
+    size_bytes: int
+    suffixes: list[tuple[str, int]]
+
+class Statistics(BaseModel):
+    max_file_size: int
+    types: list[TypeStats]
+
+class SnippetPart(BaseModel):
+    text: str
+    is_match: bool
+
+class SearchResultData(BaseModel):
+    file: FileData
+    size_bytes: int
+    snippet: list[SnippetPart]
+
+class SearchResults(BaseModel):
+    is_searchable: bool
+    is_limited: bool
+    results: list[SearchResultData]
+
+class DevFolderData(BaseModel):
+    path: str
+    name: str
+    parent: str
+    file_count: int
+    size_bytes: int
+
+class DevFolders(BaseModel):
+    status: Literal["idle", "searching", "ready", "deleting", "failed"]
+    folders: list[DevFolderData] = []
+    error: str = ""
+    delete_done: int = 0
+    delete_total: int = 0
+    current_path: str = ""
+
+class DevFolderSelection(BaseModel):
+    paths: list[str]
+
+class DvdData(BaseModel):
+    path: str
+    folder: str
+    name: str
+    size_bytes: int
+    title_count: int
+    main_seconds: float
+    all_seconds: float
+    unreadable_titles: int
+    error: str | None
+
+class Dvds(BaseModel):
+    status: Literal["idle", "searching", "ready", "failed"]
+    dvds: list[DvdData] = []
+    error: str = ""
+    read_done: int = 0
+    read_total: int = 0
+    current_path: str = ""
+
+class DvdChoice(BaseModel):
+    path: str
+    all_titles: bool
+
+class DvdSelection(BaseModel):
+    dvds: list[DvdChoice]
+
+class SettingsData(BaseModel):
+    ntfy_topic: str
+    ntfy_server_url: str
+
+class FolderEntry(BaseModel):
+    name: str
+    path: str
+
+class FolderListing(BaseModel):
+    path: str
+    parent: str | None
+    home: str
+    folders: list[FolderEntry]
+
+# Shared by all requests
+
+def get_jobs(request: Request) -> Jobs:
+    return request.app.state.jobs
+
+def get_connection(request: Request) -> Iterator[Connection]:
+    # Every request gets its own connection. FastAPI may use different threads for one request, but never at the same time.
+    with closing(connect(request.app.state.database_path, check_same_thread=False)) as connection:
+        yield connection
+
+JobsDependency = Annotated[Jobs, Depends(get_jobs)]
+ConnectionDependency = Annotated[Connection, Depends(get_connection)]
+
+def find_source(connection: Connection, source_id: int) -> Source:
+    source = next((source for source in get_sources(connection) if source.id == source_id), None)
+    if source is None:
+        raise HTTPException(404, "This source does not exist anymore.")
+    return source
+
+def to_source_data(source: Source, totals: tuple[int, int]) -> SourceData:
+    assert source.id is not None
+    return SourceData(
+        id=source.id, name=source.name, path=source.path, ocr_enabled=source.ocr_enabled,
+        file_count=totals[0], size_bytes=totals[1],
+    )
+
+def to_file_data(file: File, source: Source) -> FileData:
+    assert file.id is not None
+    folder, name = split_path(file.path, source)
+    return FileData(id=file.id, source_id=file.source_id, path=file.path, folder=folder, name=name)
+
+def to_message_data(message: Message) -> MessageData:
+    return MessageData(id=message.id, title=message.title, text=message.text, severity=message.severity)
+
+api = APIRouter(prefix="/api")
+
+# Background work
+
+@api.get("/activity")
+def read_activity(jobs: JobsDependency) -> Activity:
+    converter = jobs.converter
+    conversion = None
+    if converter is not None:
+        conversion = ConversionProgress(
+            source_name=converter.source.name,
+            dvd_name=Path(converter.dvds[converter.current].path).name,
+            number=converter.current + 1,
+            count=len(converter.dvds),
+            progress=converter.progress,
+            eta_seconds=converter.eta_seconds,
+            is_stopping=converter.was_stopped,
+        )
+    return Activity(
+        revision=jobs.revision,
+        indexing=[
+            IndexProgress(source_id=source_id, source_name=job.source.name, done=job.done, total=job.total)
+            for source_id, job in list(jobs.indexing.items())
+        ],
+        conversion=conversion,
+        messages=[to_message_data(message) for message in list(jobs.messages)],
+        notices=[to_message_data(message) for message in list(jobs.notices.values())],
+    )
+
+@api.delete("/notices/{notice_id}", status_code=204)
+def dismiss_notice(notice_id: int, jobs: JobsDependency) -> None:
+    jobs.notices.pop(notice_id, None)
+
+# Sources
+
+@api.get("/sources")
+def list_sources(connection: ConnectionDependency) -> list[SourceData]:
+    totals = get_totals_by_source(connection)
+    return [to_source_data(source, totals.get(source.id or 0, (0, 0))) for source in get_sources(connection)]
+
+@api.post("/sources", status_code=201)
+def create_source(data: NewSource, connection: ConnectionDependency) -> SourceData:
+    name = data.name.strip()
+    raw_path = data.path.strip()
+    if not name:
+        raise HTTPException(422, "Please enter a name.")
+    if not raw_path:
+        raise HTTPException(422, "Please choose a folder.")
+    path = expand_path(raw_path)
+    if not path.is_dir():
+        raise HTTPException(422, f"{path} is not a directory.")
+    source = add_source(connection, Source(id=None, name=name, path=str(path), ocr_enabled=data.ocr_enabled))
+    return to_source_data(source, (0, 0))
+
+@api.delete("/sources/{source_id}", status_code=204)
+def remove_source(source_id: int, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    with jobs.lock:
+        source = find_source(connection, source_id)
+        jobs.check_not_indexing(source)
+        delete_source(connection, source)
+
+@api.put("/sources/{source_id}/ocr", status_code=204)
+def change_ocr(source_id: int, data: OcrSetting, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    with jobs.lock:
+        source = find_source(connection, source_id)
+        jobs.check_not_indexing(source)
+        set_source_ocr(connection, source, data.enabled)
+
+@api.post("/sources/{source_id}/index", status_code=202)
+def start_indexing(source_id: int, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    with jobs.lock:
+        jobs.start_indexing(find_source(connection, source_id))
+
+@api.delete("/sources/{source_id}/index", status_code=204)
+def reset_index(source_id: int, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    with jobs.lock:
+        source = find_source(connection, source_id)
+        jobs.check_not_indexing(source)
+        reset_source(connection, source)
+
+@api.get("/sources/{source_id}/statistics")
+def read_statistics(source_id: int, connection: ConnectionDependency) -> Statistics:
+    stats = get_file_type_stats(connection, find_source(connection, source_id))
+    return Statistics(
+        max_file_size=MAX_FILE_SIZE,
+        types=[
+            TypeStats(name=s.name, file_count=s.file_count, size_bytes=s.size_bytes, suffixes=s.suffixes.most_common())
+            for s in stats
+        ],
+    )
+
+@api.get("/sources/{source_id}/search")
+def search(source_id: int, connection: ConnectionDependency, q: str = "") -> SearchResults:
+    source = find_source(connection, source_id)
+    results = search_files(connection, source, q, MAX_SEARCH_RESULTS)
+    return SearchResults(
+        is_searchable=has_text(connection, source),
+        is_limited=len(results) == MAX_SEARCH_RESULTS,
+        results=[
+            SearchResultData(
+                file=to_file_data(result.file, source),
+                size_bytes=result.file.size_bytes,
+                snippet=[SnippetPart(text=text, is_match=is_match) for text, is_match in result.snippet],
+            )
+            for result in results
+        ],
+    )
+
+# Duplicates
+
+@api.get("/sources/{source_id}/comparable")
+def list_comparable_sources(source_id: int, connection: ConnectionDependency, jobs: JobsDependency) -> list[ComparableSource]:
+    source = find_source(connection, source_id)
+    totals = get_totals_by_source(connection)
+
+    def find_reason(other: Source) -> str | None:
+        if other.id in jobs.indexing:
+            return "being indexed"
+        if other.id not in totals:
+            return "not indexed"
+        if sources_overlap(source, other):
+            return "folders overlap"
+        return None
+
+    return [
+        ComparableSource(id=other.id, name=other.name, path=other.path, reason=find_reason(other))
+        for other in get_sources(connection) if other.id is not None and other.id != source_id
+    ]
+
+SourceIds = Annotated[list[int], Query(alias="source", min_length=1, max_length=2)]
+
+@api.get("/duplicates")
+def list_duplicates(source_ids: SourceIds, connection: ConnectionDependency, jobs: JobsDependency) -> Duplicates:
+    """Lists the duplicates within one source or, with two sources, the files that exist in both. Biggest savings first."""
+    sources = {source_id: find_source(connection, source_id) for source_id in source_ids}
+    for source in sources.values():
+        jobs.check_not_indexing(source)
+
+    if len(sources) == 1:
+        groups = find_file_duplicates(connection, *sources.values())
+    else:
+        try:
+            groups = find_cross_source_duplicates(connection, *sources.values())
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+    groups.sort(key=lambda group: group[0].size_bytes * (len(group) - 1), reverse=True)
+    return Duplicates(
+        total_bytes=sum(get_source_totals(connection, source)[1] for source in sources.values()),
+        groups=[
+            DuplicateGroup(size_bytes=group[0].size_bytes, files=[to_file_data(file, sources[file.source_id]) for file in group])
+            for group in groups
+        ],
+    )
+
+@api.delete("/files/{file_id}", status_code=204)
+def delete_duplicate(file_id: int, source_ids: SourceIds, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    """Deletes a file from disk, but only if another copy of it exists in the given sources."""
+    # Requests run in parallel. Without the lock, deleting two copies at once could find each other's copy and lose both.
+    with jobs.lock:
+        file = get_file(connection, file_id)
+        if file is None:
+            raise HTTPException(404, "This file is not in the index anymore.")
+        jobs.check_not_deleting_folders()
+        jobs.check_no_overlapping_indexing(find_source(connection, file.source_id))
+        if not has_other_copy(file, get_copies(connection, file, source_ids)):
+            raise HTTPException(
+                409, "No identical copy was found on disk, so the file was kept. Index again to update the list."
+            )
+        remove_file(connection, file)
+
+@api.post("/files/{file_id}/show", status_code=204)
+def show_file(file_id: int, connection: ConnectionDependency) -> None:
+    file = get_file(connection, file_id)
+    if file is None:
+        raise HTTPException(404, "This file is not in the index anymore.")
+    show_in_file_manager(Path(file.path))
+
+# Development folders
+
+@api.post("/sources/{source_id}/dev-folders/search", status_code=202)
+def search_dev_folders(source_id: int, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    jobs.search_dev_folders(find_source(connection, source_id))
+
+@api.get("/sources/{source_id}/dev-folders")
+def list_dev_folders(source_id: int, jobs: JobsDependency) -> DevFolders:
+    job = jobs.dev_folders.get(source_id)
+    if job is None:
+        return DevFolders(status="idle")
+    # Read before the folders, which are always complete once the status says so.
+    status = job.status
+    return DevFolders(
+        status=status,
+        folders=[
+            DevFolderData(
+                path=folder.path, name=folder.name, parent=split_path(folder.path, job.source)[0],
+                file_count=folder.file_count, size_bytes=folder.size_bytes,
+            )
+            for folder in job.folders
+        ] if status == "ready" else [],
+        error=job.error,
+        delete_done=job.delete_done,
+        delete_total=job.delete_total,
+        current_path=job.current_path,
+    )
+
+@api.post("/sources/{source_id}/dev-folders/delete", status_code=202)
+def delete_dev_folders(source_id: int, data: DevFolderSelection, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    jobs.delete_dev_folders(find_source(connection, source_id), set(data.paths))
+
+# DVDs
+
+@api.post("/sources/{source_id}/dvds/search", status_code=202)
+def search_dvds(source_id: int, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    if not is_handbrake_installed():
+        raise HTTPException(409, "HandBrake was not found. Install HandBrakeCLI to convert DVDs.")
+    if jobs.converter is not None:
+        raise ConflictError("DVDs are still being converted.")
+    jobs.search_dvds(find_source(connection, source_id))
+
+@api.get("/sources/{source_id}/dvds")
+def list_dvds(source_id: int, jobs: JobsDependency) -> Dvds:
+    job = jobs.dvds.get(source_id)
+    if job is None:
+        return Dvds(status="idle")
+    status = job.status
+    return Dvds(
+        status=status,
+        dvds=[to_dvd_data(dvd, job.source) for dvd in job.dvds] if status == "ready" else [],
+        error=job.error,
+        read_done=job.read_done,
+        read_total=job.read_total,
+        current_path=job.current_path,
+    )
+
+def to_dvd_data(dvd: Dvd, source: Source) -> DvdData:
+    folder, name = split_path(dvd.path, source)
+    return DvdData(
+        path=dvd.path, folder=folder, name=name, size_bytes=dvd.size_bytes, title_count=len(dvd.titles),
+        main_seconds=max((title.seconds for title in dvd.titles), default=0),
+        all_seconds=sum(title.seconds for title in dvd.titles),
+        unreadable_titles=dvd.unreadable_titles, error=dvd.error,
+    )
+
+@api.post("/sources/{source_id}/dvds/convert", status_code=202)
+def convert_dvds(source_id: int, data: DvdSelection, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    jobs.start_converting(find_source(connection, source_id), {dvd.path: dvd.all_titles for dvd in data.dvds})
+
+@api.post("/conversion/stop", status_code=202)
+def stop_converting(jobs: JobsDependency) -> None:
+    converter = jobs.converter
+    if converter is not None:
+        converter.stop()
+
+# Settings
+
+@api.get("/settings")
+def read_settings(connection: ConnectionDependency) -> SettingsData:
+    settings = get_ntfy_settings(connection)
+    return SettingsData(ntfy_topic=settings.topic, ntfy_server_url=settings.server_url)
+
+@api.put("/settings")
+def change_settings(data: SettingsData, connection: ConnectionDependency) -> SettingsData:
+    topic = data.ntfy_topic.strip()
+    server_url = data.ntfy_server_url.strip().rstrip("/") or DEFAULT_NTFY_SERVER
+    if topic and not is_valid_topic(topic):
+        raise HTTPException(422, "A topic can only have letters, digits, - and _, and at most 64 of them.")
+    if not is_valid_server_url(server_url):
+        raise HTTPException(422, "Please enter a server URL like https://ntfy.example.com, without the topic.")
+    save_ntfy_settings(connection, NtfySettings(topic=topic, server_url=server_url))
+    return SettingsData(ntfy_topic=topic, ntfy_server_url=server_url)
+
+# Choosing a folder
+
+def expand_path(text: str) -> Path:
+    try:
+        return Path(text).expanduser().resolve()
+    except (RuntimeError, ValueError) as error:  # An unknown user after ~, or characters that no path can have.
+        raise HTTPException(422, f"{text} is not a valid path.") from error
+
+@api.get("/folders")
+def list_folders(path: str = "") -> FolderListing:
+    """Lists the folders in a folder, or in the home folder if there is no such folder."""
+    folder = expand_path(path) if path.strip() else Path.home()
+    if not folder.is_dir():
+        folder = Path.home()
+    entries: list[FolderEntry] = []
+    with os.scandir(folder) as scanned:
+        for entry in scanned:
+            try:
+                if entry.is_dir():
+                    entries.append(FolderEntry(name=entry.name, path=entry.path))
+            except OSError:
+                continue
+    entries.sort(key=lambda entry: entry.name.casefold())
+    parent = None if folder.parent == folder else str(folder.parent)
+    return FolderListing(path=str(folder), parent=parent, home=str(Path.home()), folders=entries)
+
+@api.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE"], include_in_schema=False)
+def unknown_api_path(path: str) -> None:
+    raise HTTPException(404, "Not found.")
+
+# The server
+
+def create_app(database_path: str = "database.db") -> FastAPI:
+    with closing(connect(database_path)) as connection:
+        create_tables(connection)
+    jobs = Jobs(database_path)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
+        yield
+        jobs.shut_down()
+
+    # The generated documentation is turned off, because its pages load scripts from the internet.
+    app = FastAPI(title="filemanager", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.jobs = jobs
+    app.state.database_path = database_path
+
+    @app.middleware("http")
+    async def protect(  # pyright: ignore[reportUnusedFunction]
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """
+        Keeps other websites in the same browser from using the API, which can delete files.
+
+        A website can point its own domain to this computer, but then the host is wrong. It can also send requests
+        here directly, but not with a custom header. Neither can it show the pages in a frame to steal clicks.
+        """
+        if request.url.hostname not in ALLOWED_HOSTS:
+            return JSONResponse({"detail": "Open this page with localhost or 127.0.0.1."}, 403)
+        if request.method not in ("GET", "HEAD") and REQUIRED_HEADER not in request.headers:
+            return JSONResponse({"detail": f"The {REQUIRED_HEADER} header is missing."}, 403)
+        response = await call_next(request)
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    def answer_error(status: int) -> Callable[[Request, Exception], JSONResponse]:
+        return lambda _, error: JSONResponse({"detail": str(error)}, status)
+
+    app.add_exception_handler(ConflictError, answer_error(409))
+    app.add_exception_handler(OSError, answer_error(500))
+    app.add_exception_handler(DatabaseError, answer_error(500))
+
+    app.include_router(api)
+    app.mount("/assets", StaticFiles(directory=PAGES_FOLDER / "assets", check_dir=False))
+
+    @app.get("/{path:path}")
+    def show_page(path: str) -> Response:  # pyright: ignore[reportUnusedFunction]
+        """Every other address is a page, which the script in index.html takes care of."""
+        index = PAGES_FOLDER / "index.html"
+        if not index.is_file():
+            return PlainTextResponse("The pages are not built yet. Run: npm --prefix web install && npm --prefix web run build", 503)
+        # Without this, browsers could keep using an old version that refers to scripts that no longer exist.
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
+
+    return app
+
+def add_server_arguments(parser: ArgumentParser) -> None:
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port of the web app (default: {DEFAULT_PORT})")
+    parser.add_argument("--no-browser", action="store_true", help="only start the server of the web app")
+
+def run_server(port: int, open_browser: bool) -> None:
+    """Runs the web app until it is quit with Ctrl+C."""
+    config = uvicorn.Config(create_app(), host="127.0.0.1", port=port, log_level="warning")
+    socket = config.bind_socket()
+    # The browser can connect from now on and just waits until the server has started.
+    socket.listen()
+    url = f"http://localhost:{socket.getsockname()[1]}"
+    print(f"filemanager is running on {url} (press Ctrl+C to quit)")
+    if open_browser:
+        webbrowser.open(url)
+    with suppress(KeyboardInterrupt):  # Raised again by uvicorn after it has shut down properly.
+        uvicorn.Server(config).run(sockets=[socket])
+
+def main() -> None:
+    parser = ArgumentParser(prog="filemanager-web", description="Opens filemanager in the browser.")
+    add_server_arguments(parser)
+    arguments = parser.parse_args()
+    run_server(arguments.port, not arguments.no_browser)
+
+if __name__ == "__main__":
+    main()

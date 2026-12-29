@@ -10,3 +10,7 @@ wheels/
 .venv
 
 database.db
+**/node_modules
+
+# Web interface
+src/filemanager/webui/

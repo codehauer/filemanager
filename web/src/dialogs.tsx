@@ -1,0 +1,260 @@
+import {keepPreviousData, useQuery, useQueryClient} from '@tanstack/react-query';
+import {useNavigate} from '@tanstack/react-router';
+import {Button} from '@astryxdesign/core/Button';
+import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
+import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {HStack} from '@astryxdesign/core/HStack';
+import {Icon} from '@astryxdesign/core/Icon';
+import {Layout, LayoutContent, LayoutFooter} from '@astryxdesign/core/Layout';
+import {List, ListItem} from '@astryxdesign/core/List';
+import {Text} from '@astryxdesign/core/Text';
+import {TextInput} from '@astryxdesign/core/TextInput';
+import {VStack} from '@astryxdesign/core/VStack';
+import {CornerLeftUp, Folder, House} from 'lucide-react';
+import {useState, type ReactNode} from 'react';
+
+import {request, sourcesQuery, type FolderListing, type Settings, type Source} from './api';
+import {errorMessage, useNotify} from './components';
+
+interface FormDialogProps {
+  title: string;
+  subtitle?: string;
+  submitLabel: string;
+  error: string | undefined;
+  children: ReactNode;
+  onClose: () => void;
+  onSubmit: () => Promise<void>;
+}
+
+function FormDialog({title, subtitle, submitLabel, error, children, onClose, onSubmit}: FormDialogProps) {
+  return (
+    <Dialog isOpen onOpenChange={onClose} width={560} purpose="form">
+      <Layout
+        height="auto"
+        header={<DialogHeader title={title} subtitle={subtitle} onOpenChange={onClose} />}
+        content={
+          <LayoutContent>
+            <VStack gap={4}>
+              {children}
+              {error && (
+                <span className="wrap" role="alert" style={{color: 'var(--color-text-error)'}}>
+                  {error}
+                </span>
+              )}
+            </VStack>
+          </LayoutContent>
+        }
+        footer={
+          <LayoutFooter>
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" onClick={onClose} />
+              <Button label={submitLabel} variant="primary" clickAction={onSubmit} />
+            </HStack>
+          </LayoutFooter>
+        }
+      />
+    </Dialog>
+  );
+}
+
+export function AddSourceDialog({onClose}: {onClose: () => void}) {
+  const [name, setName] = useState('');
+  const [path, setPath] = useState('');
+  const [isOcrEnabled, setIsOcrEnabled] = useState(true);
+  const [error, setError] = useState<string>();
+  const [isBrowsing, setIsBrowsing] = useState(false);
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const notify = useNotify();
+
+  async function submit() {
+    try {
+      const source = await request<Source>('POST', '/sources', {name, path, ocr_enabled: isOcrEnabled});
+      await queryClient.invalidateQueries(sourcesQuery);
+      onClose();
+      notify(`Added ${source.name}`, 'Index it to find its files.');
+      await navigate({to: '/sources/$sourceId', params: {sourceId: String(source.id)}});
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  }
+
+  function chooseFolder(folder: string) {
+    setIsBrowsing(false);
+    setPath(folder);
+    setError(undefined);
+    // Suggest the folder's name as the source name unless one was entered already.
+    if (!name.trim()) {
+      setName(folder.split('/').at(-1) ?? '');
+    }
+  }
+
+  return (
+    <>
+      <FormDialog
+        title="Add source"
+        subtitle="A source is a folder whose files get indexed."
+        submitLabel="Add source"
+        error={error}
+        onClose={onClose}
+        onSubmit={submit}
+      >
+        <HStack gap={2} vAlign="end">
+          <div className="grow">
+            <TextInput label="Folder" placeholder="e.g. ~/Downloads" value={path} onChange={setPath} onEnter={() => void submit()} />
+          </div>
+          <Button label="Browse…" onClick={() => setIsBrowsing(true)} />
+        </HStack>
+        <TextInput
+          label="Name"
+          placeholder="e.g. Local Downloads Folder"
+          value={name}
+          onChange={setName}
+          onEnter={() => void submit()}
+        />
+        <CheckboxInput
+          label="Read text in images (OCR)"
+          description="Makes indexing slower."
+          value={isOcrEnabled}
+          onChange={setIsOcrEnabled}
+        />
+      </FormDialog>
+      {isBrowsing && <FolderDialog start={path} onClose={() => setIsBrowsing(false)} onChoose={chooseFolder} />}
+    </>
+  );
+}
+
+function FolderDialog({start, onClose, onChoose}: {start: string; onClose: () => void; onChoose: (path: string) => void}) {
+  const [path, setPath] = useState(start);
+  const [isShowingHidden, setIsShowingHidden] = useState(false);
+  const {data, error} = useQuery({
+    queryKey: ['folders', path],
+    queryFn: () => request<FolderListing>('GET', `/folders?path=${encodeURIComponent(path)}`),
+    placeholderData: keepPreviousData,
+    retry: false,
+  });
+  const parent = data?.parent;
+  const folders = data?.folders.filter(folder => isShowingHidden || !folder.name.startsWith('.')) ?? [];
+
+  return (
+    <Dialog isOpen onOpenChange={onClose} width={560} purpose="form">
+      <Layout
+        height="auto"
+        header={<DialogHeader title="Choose the folder to index" onOpenChange={onClose} />}
+        content={
+          <LayoutContent>
+            <VStack gap={2}>
+              <HStack gap={2} vAlign="center">
+                <Button
+                  label="Up"
+                  size="sm"
+                  icon={<Icon icon={CornerLeftUp} size="sm" />}
+                  isDisabled={!parent}
+                  onClick={() => parent && setPath(parent)}
+                />
+                <Button
+                  label="Home"
+                  size="sm"
+                  icon={<Icon icon={House} size="sm" />}
+                  onClick={() => data && setPath(data.home)}
+                />
+                <CheckboxInput label="Hidden folders" size="sm" value={isShowingHidden} onChange={setIsShowingHidden} />
+              </HStack>
+              <Text weight="semibold" wordBreak="break-all">
+                {data?.path ?? '…'}
+              </Text>
+              {error && <span role="alert" style={{color: 'var(--color-text-error)'}}>{errorMessage(error)}</span>}
+              <div style={{height: 320, overflow: 'auto'}}>
+                <List density="compact">
+                  {folders.map(folder => (
+                    <ListItem
+                      key={folder.path}
+                      label={folder.name}
+                      startContent={<Icon icon={Folder} size="sm" color="secondary" />}
+                      onClick={() => setPath(folder.path)}
+                    />
+                  ))}
+                </List>
+                {data && !folders.length && <Text color="secondary">There are no folders in here.</Text>}
+              </div>
+            </VStack>
+          </LayoutContent>
+        }
+        footer={
+          <LayoutFooter>
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" onClick={onClose} />
+              <Button
+                label="Choose this folder"
+                variant="primary"
+                isDisabled={!data || !!error}
+                onClick={() => data && onChoose(data.path)}
+              />
+            </HStack>
+          </LayoutFooter>
+        }
+      />
+    </Dialog>
+  );
+}
+
+export function SettingsDialog({onClose}: {onClose: () => void}) {
+  const {data, error} = useQuery({
+    queryKey: ['settings'],
+    queryFn: () => request<Settings>('GET', '/settings'),
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+  });
+  const [changes, setChanges] = useState<Partial<Settings>>({});
+  const [saveError, setSaveError] = useState<string>();
+  const notify = useNotify();
+  const settings = {ntfy_topic: '', ntfy_server_url: '', ...data, ...changes};
+
+  async function save() {
+    if (!data) {
+      return;
+    }
+    try {
+      const saved = await request<Settings>('PUT', '/settings', settings);
+      onClose();
+      notify(
+        'Settings saved',
+        saved.ntfy_topic
+          ? `Finished indexing is sent to ${saved.ntfy_topic} on ${saved.ntfy_server_url}.`
+          : 'Phone notifications are turned off.',
+      );
+    } catch (caught) {
+      setSaveError(errorMessage(caught));
+    }
+  }
+
+  return (
+    <FormDialog
+      title="Settings"
+      subtitle="Get a notification on your phone when indexing finishes. Subscribe to the same topic in the ntfy app."
+      submitLabel="Save"
+      error={saveError ?? (error ? errorMessage(error) : undefined)}
+      onClose={onClose}
+      onSubmit={save}
+    >
+      <TextInput
+        label="ntfy topic"
+        description="On public servers, anyone who knows the topic can read it, so choose a name that is hard to guess."
+        placeholder="Leave empty to turn notifications off"
+        value={settings.ntfy_topic}
+        isDisabled={!data}
+        onChange={value => setChanges({...changes, ntfy_topic: value})}
+        onEnter={() => void save()}
+      />
+      <TextInput
+        label="ntfy server URL"
+        description="Leave empty to use https://ntfy.sh."
+        placeholder="https://ntfy.sh"
+        value={settings.ntfy_server_url}
+        isDisabled={!data}
+        onChange={value => setChanges({...changes, ntfy_server_url: value})}
+        onEnter={() => void save()}
+      />
+    </FormDialog>
+  );
+}

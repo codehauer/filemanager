@@ -49,8 +49,10 @@ npm --prefix web run build
 Then start the server, which opens the app in your browser:
 
 ```sh
-uv run filemanager-web
+uv run filemanager --web
 ```
+
+`uv run filemanager-web` does the same.
 
 Use `--port` to change the port (default: 8765) and `--no-browser` to only start the server. `Ctrl+C` quits it. Indexing and converting continue when the browser is closed, but not when the server is quit.
 
@@ -237,4 +239,4 @@ uv run pyright
 npm --prefix web run typecheck
 ```
 
-To see changes to the web app right away, start `uv run filemanager-web --no-browser` and `npm --prefix web run dev` side by side, and open the address that the second one prints. The Python server has to be restarted after changes to it.
+To see changes to the web app right away, start `uv run filemanager --web --no-browser` and `npm --prefix web run dev` side by side, and open the address that the second one prints. The Python server has to be restarted after changes to it.

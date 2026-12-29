@@ -1,3 +1,4 @@
+from argparse import ArgumentParser
 from collections import Counter
 from collections.abc import Callable
 from contextlib import closing
@@ -29,6 +30,7 @@ from filemanager.entities import DEFAULT_NTFY_SERVER, DevFolder, Dvd, File, File
 from filemanager.formatting import format_duration, format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
 from filemanager.tasks import find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, has_other_copy, remove_file, show_in_file_manager, sources_overlap, summarize_indexing
+from filemanager.web import add_server_arguments, run_server
 
 
 THEME = "tokyo-night"
@@ -1986,7 +1988,14 @@ class FileManagerApp(App[None]):
 
 
 def main() -> None:
-    FileManagerApp().run()
+    parser = ArgumentParser(prog="filemanager", description="Finds and deletes duplicate files.")
+    parser.add_argument("--web", action="store_true", help="open the web app in the browser instead of the terminal app")
+    add_server_arguments(parser)
+    arguments = parser.parse_args()
+    if arguments.web:
+        run_server(arguments.port, not arguments.no_browser)
+    else:
+        FileManagerApp().run()
 
 
 if __name__ == "__main__":

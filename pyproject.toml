@@ -1,7 +1,7 @@
 [project]
 name = "filemanager"
 version = "0.1.0"
-description = "Terminal app for finding and deleting duplicate files"
+description = "Terminal and web app for finding and deleting duplicate files"
 readme = "README.md"
 requires-python = ">=3.13"
 classifiers = [
@@ -10,11 +10,13 @@ classifiers = [
     "Topic :: System :: Filesystems",
 ]
 dependencies = [
+    "fastapi>=0.170.2",
     "paddleocr>=3.8.0",
     "paddlepaddle>=3.3.1",
     "pypdfium2>=5.16.0",
     "textual>=8.2.8",
     "textual-fspicker>=1.1.0",
+    "uvicorn>=0.58.0",
 ]
 
 [dependency-groups]
@@ -24,6 +26,7 @@ dev = [
 
 [project.scripts]
 filemanager = "filemanager.ui:main"
+filemanager-web = "filemanager.web:main"
 
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]

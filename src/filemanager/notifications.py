@@ -46,7 +46,7 @@ def index_message(summary: IndexSummary) -> str:
     else:
         lines.append("Duplicates: none")
     if summary.removed_files:
-        lines.append(f"Removed: {plural(summary.removed_files, 'file')} no longer on disk")
+        lines.append(f"Removed: {plural(summary.removed_files, 'file')} deleted or in the trash")
     return "\n".join(lines)
 
 def send_index_notification(settings: NtfySettings, source: Source, summary: IndexSummary) -> None:

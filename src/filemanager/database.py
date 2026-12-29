@@ -107,6 +107,29 @@ def get_source_totals(connection: Connection, source: Source) -> tuple[int, int]
     cursor = connection.execute("SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM files WHERE source_id = ?", (source.id,))
     return cursor.fetchone()
 
+def get_totals_by_source(connection: Connection) -> dict[int, tuple[int, int]]:
+    """Returns the number of indexed files and their total size in bytes for each source that has files."""
+    rows: list[tuple[int, int, int]] = connection.execute(
+        "SELECT source_id, COUNT(*), SUM(size_bytes) FROM files GROUP BY source_id"
+    ).fetchall()
+    return {source_id: (file_count, size_bytes) for source_id, file_count, size_bytes in rows}
+
+def get_file(connection: Connection, file_id: int) -> File | None:
+    """Returns an indexed file without its text."""
+    row = connection.execute("SELECT id, source_id, path, size_bytes, hash FROM files WHERE id = ?", (file_id,)).fetchone()
+    return None if row is None else File(*row)
+
+def get_copies(connection: Connection, file: File, source_ids: list[int]) -> list[File]:
+    """Returns the other indexed files in these sources with the same size and hash, without their text."""
+    rows: list[tuple[int, int, str, int, str]] = connection.execute(
+        f"""
+        SELECT id, source_id, path, size_bytes, hash FROM files
+        WHERE size_bytes = ? AND hash = ? AND id != ? AND source_id IN ({", ".join("?" * len(source_ids))})
+        """,
+        (file.size_bytes, file.hash, file.id, *source_ids),
+    ).fetchall()
+    return [File(*row) for row in rows]
+
 def get_file_sizes(connection: Connection, source: Source) -> list[tuple[str, int]]:
     """Returns the path and size in bytes of all indexed files of a source."""
     return connection.execute("SELECT path, size_bytes FROM files WHERE source_id = ?", (source.id,)).fetchall()

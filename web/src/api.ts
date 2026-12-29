@@ -1,0 +1,193 @@
+/** The API of the Python server. The types match the models in src/filemanager/web.py. */
+
+import {queryOptions, useQuery} from '@tanstack/react-query';
+
+export interface Source {
+  id: number;
+  name: string;
+  path: string;
+  ocr_enabled: boolean;
+  file_count: number;
+  size_bytes: number;
+}
+
+export interface IndexProgress {
+  source_id: number;
+  source_name: string;
+  done: number;
+  /** Unknown while the files are still being listed. */
+  total: number | null;
+}
+
+export interface Message {
+  id: number;
+  title: string;
+  text: string;
+  severity: 'info' | 'error';
+}
+
+export interface Conversion {
+  source_name: string;
+  dvd_name: string;
+  number: number;
+  count: number;
+  /** Share of the current DVD that is done, from 0 to 1. */
+  progress: number;
+  eta_seconds: number | null;
+  is_stopping: boolean;
+}
+
+export interface Activity {
+  revision: number;
+  indexing: IndexProgress[];
+  conversion: Conversion | null;
+  messages: Message[];
+  notices: Message[];
+}
+
+export interface ComparableSource {
+  id: number;
+  name: string;
+  path: string;
+  reason: string | null;
+}
+
+export interface IndexedFile {
+  id: number;
+  source_id: number;
+  path: string;
+  folder: string;
+  name: string;
+}
+
+export interface DuplicateGroup {
+  size_bytes: number;
+  files: IndexedFile[];
+}
+
+export interface Duplicates {
+  total_bytes: number;
+  groups: DuplicateGroup[];
+}
+
+export interface TypeStats {
+  name: string;
+  file_count: number;
+  size_bytes: number;
+  suffixes: [string, number][];
+}
+
+export interface Statistics {
+  max_file_size: number;
+  types: TypeStats[];
+}
+
+export interface SearchResults {
+  is_searchable: boolean;
+  is_limited: boolean;
+  results: {file: IndexedFile; size_bytes: number; snippet: {text: string; is_match: boolean}[]}[];
+}
+
+export interface DevFolder {
+  path: string;
+  name: string;
+  parent: string;
+  file_count: number;
+  size_bytes: number;
+}
+
+export interface DevFolders {
+  status: 'idle' | 'searching' | 'ready' | 'deleting' | 'failed';
+  folders: DevFolder[];
+  error: string;
+  delete_done: number;
+  delete_total: number;
+  current_path: string;
+}
+
+export interface Dvd {
+  path: string;
+  folder: string;
+  name: string;
+  size_bytes: number;
+  title_count: number;
+  main_seconds: number;
+  all_seconds: number;
+  unreadable_titles: number;
+  error: string | null;
+}
+
+export interface Dvds {
+  status: 'idle' | 'searching' | 'ready' | 'failed';
+  dvds: Dvd[];
+  error: string;
+  read_done: number;
+  read_total: number;
+  current_path: string;
+}
+
+export interface Settings {
+  ntfy_topic: string;
+  ntfy_server_url: string;
+}
+
+export interface FolderListing {
+  path: string;
+  parent: string | null;
+  home: string;
+  folders: {name: string; path: string}[];
+}
+
+export async function request<T = void>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`/api${path}`, {
+      method,
+      // The server refuses changes without this header, because other websites cannot send it.
+      headers: {'X-Filemanager': '1', ...(body !== undefined && {'Content-Type': 'application/json'})},
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('filemanager cannot be reached. Is it still running?');
+  }
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(readErrorDetail(text) ?? `The server answered with error ${response.status}.`);
+  }
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
+function readErrorDetail(text: string): string | undefined {
+  try {
+    const detail: unknown = JSON.parse(text).detail;
+    return typeof detail === 'string' ? detail : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export const sourcesQuery = queryOptions({
+  queryKey: ['sources'],
+  queryFn: () => request<Source[]>('GET', '/sources'),
+});
+
+export const activityQuery = queryOptions({
+  queryKey: ['activity'],
+  queryFn: () => request<Activity>('GET', '/activity'),
+  refetchInterval: ({state}) => (state.data?.indexing.length || state.data?.conversion ? 500 : 3000),
+});
+
+export function useIndexProgress(sourceId: number): IndexProgress | undefined {
+  return useQuery(activityQuery).data?.indexing.find(progress => progress.source_id === sourceId);
+}
+
+export function duplicatesQuery(sourceIds: number[]) {
+  return queryOptions({
+    queryKey: ['duplicates', ...sourceIds],
+    queryFn: () => request<Duplicates>('GET', `/duplicates?${sourceParameters(sourceIds)}`),
+  });
+}
+
+export function sourceParameters(sourceIds: number[]): string {
+  return sourceIds.map(id => `source=${id}`).join('&');
+}

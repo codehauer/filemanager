@@ -1,0 +1,139 @@
+@import '@astryxdesign/core/reset.css';
+@import '@astryxdesign/core/astryx.css';
+@import '@astryxdesign/theme-neutral/theme.css';
+@import '@astryxdesign/theme-neutral/fonts.css';
+
+/* Layout that the components do not cover. Colors and spacing come from the theme. */
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-4);
+  height: 100%;
+  min-height: 480px;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: var(--spacing-3);
+}
+
+.panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-container, 12px);
+  background: var(--color-background-card);
+  overflow: hidden;
+}
+
+.panel-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-2) var(--spacing-4);
+  padding: var(--spacing-2) var(--spacing-4);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.centered {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-3);
+  padding: var(--spacing-6);
+  text-align: center;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-3);
+  padding-inline: var(--spacing-4);
+  box-sizing: border-box;
+}
+
+.row.is-selectable {
+  cursor: pointer;
+}
+
+.row.is-file {
+  padding-inline-start: var(--spacing-8);
+}
+
+.row.is-file:hover,
+.row.is-selectable:hover {
+  background: var(--color-overlay-hover);
+}
+
+.row.is-group {
+  background: var(--color-background-muted);
+  border-top: 1px solid var(--color-border);
+}
+
+.row.is-dvd {
+  padding-block: var(--spacing-2);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.fixed-number {
+  width: 88px;
+  text-align: end;
+  flex: none;
+}
+
+/* Long paths lose the end of their folder first, so the name of the file stays readable. */
+.path {
+  display: flex;
+  min-width: 0;
+  white-space: pre;
+}
+
+.path > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.path > :first-child {
+  flex: 0 1000 auto;
+  color: var(--color-text-secondary);
+}
+
+.path > :last-child {
+  flex: 0 1 auto;
+  font-weight: 600;
+}
+
+.wrap {
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+mark {
+  background: var(--color-warning-muted);
+  color: inherit;
+  font-weight: 600;
+  border-radius: 2px;
+}
+
+.activity {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-2);
+}
