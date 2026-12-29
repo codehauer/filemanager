@@ -117,6 +117,15 @@ def get_file_paths(connection: Connection, source_id: int) -> set[str]:
     rows: list[tuple[str]] = cursor.fetchall()
     return {path for (path,) in rows}
 
+def get_files_in_folder(connection: Connection, folder: str) -> list[tuple[int, str]]:
+    """Returns the source id and path of all indexed files below a folder, in every source."""
+    # "0" is the character after "/", so this range holds exactly the paths that start with "folder/".
+    # Unlike LIKE it can use the index, for which the source ids have to be listed as well.
+    return connection.execute(
+        "SELECT source_id, path FROM files WHERE source_id IN (SELECT id FROM sources) AND path >= ? AND path < ?",
+        (f"{folder}/", f"{folder}0"),
+    ).fetchall()
+
 def get_files_with_duplicates(connection: Connection, source_id: int) -> list[File]:
     """
     Returns all files of a source that share their size and hash with another file of it,

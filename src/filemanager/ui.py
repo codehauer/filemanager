@@ -1,3 +1,4 @@
+from collections import Counter
 from contextlib import closing
 import time
 from dataclasses import dataclass
@@ -13,13 +14,16 @@ from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
-from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList, ProgressBar, Static, Tree
+from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList, ProgressBar, SelectionList, Static, Tree
 from textual.widgets.option_list import Option
+from textual.widgets.selection_list import Selection
+from textual.worker import Worker, get_current_worker  # pyright: ignore[reportUnknownVariableType]
 from textual_fspicker import SelectDirectory
 
 from filemanager.crawler import MAX_FILE_SIZE, index_files
 from filemanager.database import add_source, create_tables, delete_source, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
-from filemanager.entities import DEFAULT_NTFY_SERVER, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
+from filemanager.devfolders import GIT_FOLDER, delete_dev_folder, find_dev_folders
+from filemanager.entities import DEFAULT_NTFY_SERVER, DevFolder, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
 from filemanager.formatting import format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
 from filemanager.tasks import find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, has_other_copy, remove_file, show_in_file_manager, sources_overlap, summarize_indexing
@@ -312,11 +316,13 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
     }
 
     #subject {
+        width: 1fr;
         text-style: bold;
         margin: 1 0;
     }
 
     #warning {
+        width: 1fr;
         color: $text-muted;
     }
 
@@ -690,6 +696,256 @@ class StatisticsScreen(Screen[None]):
         self.dismiss(None)
 
 
+class DevFoldersScreen(ModalScreen[None]):
+    """
+    Lists the development folders of a source, like node_modules, and deletes the selected ones at once.
+
+    Covers the whole screen, but is modal so that the app's keys cannot start indexing while folders are deleted.
+    """
+
+    DEFAULT_CSS = """
+    DevFoldersScreen {
+        background: $background;
+    }
+
+    DevFoldersScreen #stats {
+        height: auto;
+        margin: 1 1 0 1;
+    }
+
+    #folders-panel {
+        height: 1fr;
+        margin: 1 2;
+        border: round $primary;
+        border-title-color: $accent;
+        border-title-style: bold;
+        border-subtitle-color: $text-muted;
+    }
+
+    #folders {
+        height: 1fr;
+        border: none;
+        background: transparent;
+    }
+
+    #folders-message {
+        width: 1fr;
+        height: 1fr;
+        content-align: center middle;
+        text-align: center;
+        color: $text-muted;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "back", "Back"),
+        Binding("a", "toggle_all", "All / none"),
+        Binding("t", "toggle_type", "All / none of this type"),
+        Binding("x,delete", "delete_folders", "Delete selected"),
+    ]
+
+    def __init__(self, database_path: str, source: Source) -> None:
+        super().__init__()
+        self._database_path = database_path
+        self._source = source
+        self._folders: list[DevFolder] = []
+        self._busy = True
+        """Whether folders are being searched or deleted."""
+        self._deleting = False
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        with Horizontal(id="stats"):
+            yield StatCard("Folders selected", id="stat-folders")
+            yield StatCard("Files", id="stat-files")
+            yield StatCard("Size", id="stat-size")
+        with Container(id="folders-panel") as panel:
+            panel.border_title = Text(f"⌦ Development folders in {self._source.name}")
+            panel.border_subtitle = "biggest first · space select · t type · a all · x delete selected"
+            yield SelectionList[int](id="folders")
+            yield Static(id="folders-message", markup=False)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.sub_title = f"Development folders in {self._source.name}"
+        self._show_message("Searching for development folders…")
+        self._find_folders()
+
+    def _list(self) -> SelectionList[int]:
+        return cast(SelectionList[int], self.query_one("#folders", SelectionList))
+
+    def _show_message(self, message: str) -> None:
+        """Shows a message instead of the list."""
+        self._list().display = False
+        label = self.query_one("#folders-message", Static)
+        label.update(message)
+        label.display = True
+
+    # Searching
+
+    @work(thread=True)
+    def _find_folders(self) -> None:
+        worker = cast(Worker[None], get_current_worker())
+        folders: list[DevFolder] = []
+        error: OSError | None = None
+        try:
+            for folder in find_dev_folders(self._source):
+                if worker.is_cancelled:
+                    return
+                folders.append(folder)
+        except OSError as caught:
+            error = caught
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._folders_found, folders, error)  # pyright: ignore[reportUnknownMemberType]
+
+    def _folders_found(self, folders: list[DevFolder], error: OSError | None) -> None:
+        self._busy = False
+        if error is not None:
+            self.notify(str(error), title="Could not search for folders", severity="error", markup=False)
+            self.dismiss(None)
+            return
+        self._show_folders(folders, {folder.path for folder in folders})
+
+    def _show_folders(self, folders: list[DevFolder], selected: set[str]) -> None:
+        self._folders = sorted(folders, key=lambda folder: (-folder.size_bytes, folder.path))
+        name_width = max((cell_len(folder.name) for folder in folders), default=0)
+        folder_list = self._list()
+        folder_list.clear_options()
+        folder_list.add_options([
+            Selection(self._folder_label(folder, name_width), index, folder.path in selected)
+            for index, folder in enumerate(self._folders)
+        ])
+        self._update_stats()
+
+        if not self._folders:
+            self._show_message("No development folders found.")
+            return
+        self.query_one("#folders-message", Static).display = False
+        folder_list.display = True
+        folder_list.highlighted = 0
+        folder_list.focus()
+
+    def _folder_label(self, folder: DevFolder, name_width: int) -> Text:
+        parent = Path(folder.path).relative_to(self._source.path).parent
+        return Text.assemble(
+            (set_cell_size(folder.name, name_width), "bold yellow" if folder.name == GIT_FOLDER else "bold"),
+            f"  {format_size(folder.size_bytes):>10}  ",
+            ("in this folder" if str(parent) == "." else str(parent), "dim"),
+        )
+
+    # Selecting
+
+    def _selected(self) -> list[DevFolder]:
+        return [self._folders[index] for index in sorted(self._list().selected)]
+
+    @on(SelectionList.SelectedChanged, "#folders")
+    def _update_stats(self) -> None:
+        selected = self._selected()
+        self.query_one("#stat-folders", StatCard).set_value(f"{len(selected):,} of {len(self._folders):,}")
+        self.query_one("#stat-files", StatCard).set_value(f"{sum(folder.file_count for folder in selected):,}")
+        self.query_one("#stat-size", StatCard).set_value(format_size(sum(folder.size_bytes for folder in selected)))
+
+    def _toggle(self, indexes: set[int]) -> None:
+        """Selects all of these folders, or deselects them if they are all selected already."""
+        folder_list = self._list()
+        change = folder_list.deselect if indexes <= set(folder_list.selected) else folder_list.select
+        for index in indexes:
+            change(index)
+
+    def action_toggle_all(self) -> None:
+        if not self._busy:
+            self._toggle(set(range(len(self._folders))))
+
+    def action_toggle_type(self) -> None:
+        highlighted = self._list().highlighted
+        if self._busy or highlighted is None:
+            return
+        name = self._folders[highlighted].name
+        self._toggle({index for index, folder in enumerate(self._folders) if folder.name == name})
+
+    # Deleting
+
+    def action_delete_folders(self) -> None:
+        if self._busy:
+            return
+        selected = self._selected()
+        if not selected:
+            self.notify("Select at least one folder to delete.", severity="warning")
+            return
+
+        def on_answer(confirmed: bool | None) -> None:
+            if confirmed:
+                self._busy = self._deleting = True
+                self._show_message("Deleting…")
+                self._delete_folders(selected)
+
+        counts = Counter(folder.name for folder in selected)
+        warning = "This cannot be undone."
+        if GIT_FOLDER in counts:
+            warning = (
+                "Deleting .git folders loses the history of these repositories, "
+                "including commits that were never pushed. This cannot be undone."
+            )
+        dialog = ConfirmDeleteScreen(
+            title="Delete development folders",
+            message=f"{plural(len(selected), 'folder')} will be deleted from disk and removed from the index:",
+            subject=f"{', '.join(f'{count:,} × {name}' for name, count in counts.most_common())}\n"
+            f"{format_size(sum(folder.size_bytes for folder in selected))} in {self._source.path}",
+            warning=warning,
+        )
+        self.app.push_screen(dialog, on_answer)  # pyright: ignore[reportUnknownMemberType]
+
+    @work(thread=True)
+    def _delete_folders(self, folders: list[DevFolder]) -> None:
+        """Runs in a background thread with its own connection, since large folders take a while to delete."""
+        worker = cast(Worker[None], get_current_worker())
+        deleted: list[DevFolder] = []
+        errors: list[str] = []
+        try:
+            with closing(connect(self._database_path)) as connection:
+                for number, folder in enumerate(folders, start=1):
+                    if worker.is_cancelled:
+                        return
+                    self.app.call_from_thread(  # pyright: ignore[reportUnknownMemberType]
+                        self._show_message, f"Deleting folder {number:,} of {len(folders):,}…\n\n{folder.path}"
+                    )
+                    try:
+                        delete_dev_folder(connection, folder)
+                    except OSError as error:
+                        errors.append(str(error))
+                    else:
+                        deleted.append(folder)
+        except DatabaseError as error:
+            errors.append(f"The index could not be updated: {error}")
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._folders_deleted, deleted, errors)  # pyright: ignore[reportUnknownMemberType]
+
+    def _folders_deleted(self, deleted: list[DevFolder], errors: list[str]) -> None:
+        self._busy = self._deleting = False
+        if deleted:
+            self.notify(
+                format_size(sum(folder.size_bytes for folder in deleted)),
+                title=f"Deleted {plural(len(deleted), 'folder')}",
+            )
+        if errors:
+            more = f"\n… and {len(errors) - 1:,} more" if len(errors) > 1 else ""
+            self.notify(errors[0] + more, title="Could not delete everything", severity="error", markup=False)
+
+        # Folders that could not be deleted stay listed, but have to be selected again.
+        gone = {folder.path for folder in deleted}
+        remaining = [folder for folder in self._folders if folder.path not in gone]
+        if remaining:
+            self._show_folders(remaining, set())
+        else:
+            self.dismiss(None)
+
+    def action_back(self) -> None:
+        if self._deleting:
+            self.notify("Folders are still being deleted.", severity="warning")
+            return
+        self.dismiss(None)
+
+
 class SearchScreen(Screen[None]):
     """Searches the text content of the files within a source while typing. Results can be shown in the file manager."""
 
@@ -919,6 +1175,7 @@ class FileManagerApp(App[None]):
         Binding("c", "compare_sources", "Compare"),
         Binding("t", "show_statistics", "Statistics"),
         Binding("s,slash", "search", "Search"),
+        Binding("f", "show_dev_folders", "Dev folders"),
         Binding("o", "toggle_ocr", "OCR on/off"),
         Binding("r", "reset_source", "Reset index"),
         Binding("x,delete", "delete_source", "Delete source"),
@@ -945,7 +1202,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates · c compare · t statistics · s search · o OCR · r reset · x delete · , settings"
+            panel.border_subtitle = "a add · i index · d duplicates · c compare · t statistics · s search · f dev folders · o OCR · r reset · x delete · , settings"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(
@@ -1283,6 +1540,22 @@ class FileManagerApp(App[None]):
             self.notify(f"{source.name} has no indexed files. Press i to index it.", severity="warning")
             return
         self.push_screen(StatisticsScreen(source, stats))
+
+    # Deleting development folders
+
+    def action_show_dev_folders(self) -> None:
+        source = self._selected_source()
+        if source is None or source.id is None:
+            self.notify("Add or select a source first.", severity="warning")
+            return
+        # Indexing fails when files disappear, so sources that share files with this one must not be indexed either.
+        for other in self.load_sources():
+            if other.id in self._indexing and sources_overlap(source, other):
+                self.notify(f"{other.name} is still being indexed, try again when it is done.", severity="warning")
+                return
+
+        # Refresh the file counts once the screen is closed, since files may have been deleted there.
+        self.push_screen(DevFoldersScreen(self._database_path, source), lambda _: self.refresh_sources())
 
     # Comparing two sources
 

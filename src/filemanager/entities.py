@@ -34,6 +34,14 @@ class FileTypeStats:
     """Number of files with each extension. Files without one are counted under an empty string."""
 
 @dataclass
+class DevFolder:
+    """A folder on disk that a development tool created, like node_modules."""
+    path: str
+    name: str
+    file_count: int
+    size_bytes: int
+
+@dataclass
 class IndexResult:
     """What an indexing run changed in the index."""
     added_files: int

@@ -14,6 +14,7 @@ Built with [Textual](https://textual.textualize.io/).
 - **Duplicate detection**: files count as duplicates when they have the same size and SHA-256 hash.
 - **Cross source deduplication**: compare two sources to find files that exist in both, and delete the copies you do not need.
 - **Statistics**: see how many pictures, videos, PDFs, text documents and other file types a source has, and how much space they take.
+- **Development folder cleanup**: find folders like `.venv`, `node_modules` and `.git` in a source and delete them all at once.
 - **Phone notifications**: get a push notification through [ntfy](https://ntfy.sh) when indexing finishes.
 - **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed. A bar compares the size now with the size without duplicates.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
@@ -50,6 +51,7 @@ The index is stored in a SQLite file called `database.db` in the **current worki
 5. Press `c` to compare the selected source with another one. Both have to be indexed. Files that exist in both are listed with the name of their source and can be deleted the same way.
 6. Press `s` to search the text of the files in the selected source. Press `Enter` on a result to show it in your file manager.
 7. Press `t` to see how many files of each type the selected source has.
+8. Press `f` to find the development folders in the selected source. All of them are selected at first; deselect the ones to keep, then press `x` to delete the rest.
 
 ### Phone notifications
 
@@ -72,6 +74,7 @@ On public servers like `ntfy.sh`, anyone who knows the topic can read its notifi
 | `c` | Compare the selected source with another one |
 | `t` | Show the file types in the selected source |
 | `s` / `/` | Search the text of the files in the selected source |
+| `f` | Find and delete development folders in the selected source |
 | `o` | Turn OCR on or off for the selected source |
 | `r` | Reset the index of the selected source |
 | `x` / `Del` | Delete the selected source from the index |
@@ -90,6 +93,16 @@ On public servers like `ntfy.sh`, anyone who knows the topic can read its notifi
 | Key | Action |
 | --- | --- |
 | `Esc` / `t` | Back to the sources |
+
+**Development folders**
+
+| Key | Action |
+| --- | --- |
+| `Space` / `Enter` | Select or deselect the folder |
+| `t` | Select or deselect all folders of the same type |
+| `a` | Select or deselect all folders |
+| `x` / `Del` | Delete the selected folders |
+| `Esc` | Back to the sources |
 
 **Search**
 
@@ -121,6 +134,11 @@ On public servers like `ntfy.sh`, anyone who knows the topic can read its notifi
 - Before a duplicate is deleted, it is compared with the other copies on disk. If no identical copy is left, for example because the index is outdated, the file is kept.
 - Resetting a source removes all of its files from the index, but keeps the source and its settings. Indexing it again then picks up changed files and extracts all text from scratch.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
+- Development folders are searched on disk, so the source does not have to be indexed. These are found:
+  - by name: `.git`, `.venv`, `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`, `.next`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.turbo`
+  - only if they belong to a project: `venv` and `env` with a `pyvenv.cfg`, `target` next to a `Cargo.toml` or `pom.xml`, `.gradle` next to a Gradle build file
+- Other hidden folders are not searched for development folders, because installed programs like `~/.nvm` keep their own there. Symbolic links and the environment filemanager itself runs in are left out too.
+- Deleting development folders removes them from disk **and** their files from the index of all sources. This cannot be undone. Most of them can be created again by their tools, but deleting `.git` loses the history of the repository, including commits that were never pushed.
 - Deleting a file removes it from disk **and** from the index. This cannot be undone.
 
 The database has three tables, plus the search index `files_fts`, which triggers keep in sync with `files`:
@@ -138,6 +156,7 @@ src/filemanager/
 ├── entities.py       # File and Source dataclasses
 ├── database.py       # SQLite schema and queries
 ├── crawler.py        # Walks a source, hashes its files and reads text from images and PDFs
+├── devfolders.py     # Finds and deletes development folders like node_modules
 ├── ocr.py            # Reads text from images with PaddleOCR
 ├── pdf.py            # Extracts text from PDFs with pypdfium2
 ├── notifications.py  # Sends phone notifications with ntfy
