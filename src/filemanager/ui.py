@@ -18,7 +18,7 @@ from textual.widgets.option_list import Option
 from textual_fspicker import SelectDirectory
 
 from filemanager.crawler import MAX_FILE_SIZE, index_files
-from filemanager.database import add_source, create_tables, delete_source, get_files, get_ntfy_settings, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
+from filemanager.database import add_source, create_tables, delete_source, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
 from filemanager.entities import DEFAULT_NTFY_SERVER, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
 from filemanager.formatting import format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
@@ -440,6 +440,11 @@ class DuplicatesScreen(Screen[None]):
         margin: 1 1 0 1;
     }
 
+    #savings {
+        margin: 1 3 0 3;
+        text-align: center;
+    }
+
     #duplicates-panel {
         height: 1fr;
         margin: 1 2;
@@ -460,6 +465,8 @@ class DuplicatesScreen(Screen[None]):
         Binding("delete,x", "delete_file", "Delete file"),
     ]
 
+    SAVINGS_BAR_WIDTH = 30
+
     def __init__(self, connection: Connection, sources: list[Source], groups: list[list[File]]) -> None:
         super().__init__()
         self._connection = connection
@@ -474,6 +481,7 @@ class DuplicatesScreen(Screen[None]):
             yield StatCard("Groups", id="stat-groups")
             yield StatCard("Duplicate files", id="stat-files")
             yield StatCard("Could be freed", id="stat-wasted")
+        yield Static(id="savings")
 
         with Container(id="duplicates-panel") as panel:
             panel.border_title = f"⧉ Duplicates {self._scope}"
@@ -539,6 +547,22 @@ class DuplicatesScreen(Screen[None]):
         self.query_one("#stat-groups", StatCard).set_value(str(len(self._groups)))
         self.query_one("#stat-files", StatCard).set_value(str(sum(len(group) for group in self._groups)))
         self.query_one("#stat-wasted", StatCard).set_value(format_size(wasted))
+        self.query_one("#savings", Static).update(self._savings_text(wasted))
+
+    def _savings_text(self, wasted: int) -> Text:
+        """Compares the size of the sources now with their size if only one copy of each duplicate was kept."""
+        total = sum(get_source_totals(self._connection, source)[1] for source in self._sources.values())
+        share = wasted / total if total else 0
+        filled = round(share * self.SAVINGS_BAR_WIDTH)
+        if wasted:
+            filled = max(1, filled)
+        percent = "<1%" if 0 < share < 0.01 else f"{share:.0%}"
+        return Text.assemble(
+            ("Now ", "dim"), (format_size(total), "bold"),
+            ("  →  without duplicates ", "dim"), (format_size(total - wasted), "bold green"),
+            "   ", ("█" * filled, "yellow"), ("░" * (self.SAVINGS_BAR_WIDTH - filled), "dim"),
+            (f" {percent} saved", "bold yellow"),
+        )
 
     def action_back(self) -> None:
         self.dismiss(None)

@@ -15,7 +15,7 @@ Built with [Textual](https://textual.textualize.io/).
 - **Cross source deduplication**: compare two sources to find files that exist in both, and delete the copies you do not need.
 - **Statistics**: see how many pictures, videos, PDFs, text documents and other file types a source has, and how much space they take.
 - **Phone notifications**: get a push notification through [ntfy](https://ntfy.sh) when indexing finishes.
-- **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed.
+- **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed. A bar compares the size now with the size without duplicates.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
 
 ## Requirements
