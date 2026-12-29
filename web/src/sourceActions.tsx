@@ -4,7 +4,7 @@ import {MoreMenu} from '@astryxdesign/core/MoreMenu';
 import {RotateCcw, ScanText, Trash2} from 'lucide-react';
 import {useState} from 'react';
 
-import {activityQuery, request, sourcesQuery, useIndexProgress, type Source} from './api';
+import {activityQuery, request, sourcesQuery, useIndexProgress, useIsOcrInstalled, type Source} from './api';
 import {ConfirmDialog, useNotify, useRun} from './components';
 import {plural} from './format';
 
@@ -40,6 +40,7 @@ export function useChangeOcr() {
 export function SourceMenu({source}: {source: Source}) {
   const [asking, setAsking] = useState<'reset' | 'delete'>();
   const isIndexing = useIndexProgress(source.id) !== undefined;
+  const isOcrInstalled = useIsOcrInstalled();
   const changeOcr = useChangeOcr();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -71,9 +72,9 @@ export function SourceMenu({source}: {source: Source}) {
         alignment="end"
         items={[
           {
-            label: source.ocr_enabled ? 'Turn OCR off' : 'Turn OCR on',
+            label: !isOcrInstalled ? 'OCR is not installed' : source.ocr_enabled ? 'Turn OCR off' : 'Turn OCR on',
             icon: ScanText,
-            isDisabled: isIndexing,
+            isDisabled: isIndexing || !isOcrInstalled,
             onClick: () => void changeOcr(source, !source.ocr_enabled),
           },
           {

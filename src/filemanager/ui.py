@@ -23,12 +23,13 @@ from textual.worker import Worker, get_current_worker  # pyright: ignore[reportU
 from textual_fspicker import SelectDirectory
 
 from filemanager.crawler import MAX_FILE_SIZE, index_files
-from filemanager.database import add_source, create_tables, delete_source, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
+from filemanager.database import add_source, create_tables, delete_source, get_default_database_path, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
 from filemanager.devfolders import GIT_FOLDER, delete_dev_folder, find_dev_folders
 from filemanager.dvd import DvdConverter, find_dvd_folders, is_handbrake_installed, read_dvd
 from filemanager.entities import DEFAULT_NTFY_SERVER, DevFolder, Dvd, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
 from filemanager.formatting import format_duration, format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
+from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
 from filemanager.tasks import find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, has_other_copy, remove_file, show_in_file_manager, sources_overlap, summarize_indexing
 from filemanager.web import add_server_arguments, run_server
 
@@ -154,7 +155,10 @@ class AddSourceScreen(ModalScreen[Source | None]):
             with Horizontal(id="path-row"):
                 yield Input(placeholder="e.g. ~/Downloads", id="path")
                 yield Button("Browse…", id="browse")
-            yield Checkbox("Read text in images (OCR), makes indexing slower", value=True, id="ocr")
+            if is_ocr_installed():
+                yield Checkbox("Read text in images (OCR), makes indexing slower", value=True, id="ocr")
+            else:
+                yield Checkbox("Read text in images (OCR), not installed", value=False, disabled=True, id="ocr")
             yield Label("", id="error")
             with Horizontal(id="buttons"):
                 yield Button("Cancel", variant="default", id="cancel")
@@ -1429,7 +1433,7 @@ class FileManagerApp(App[None]):
         Binding("q", "quit", "Quit"),
     ]
 
-    def __init__(self, database_path: str = "database.db") -> None:
+    def __init__(self, database_path: str) -> None:
         super().__init__()
         self._database_path = database_path
         self._connection = connect(database_path)
@@ -1514,7 +1518,7 @@ class FileManagerApp(App[None]):
             table.add_row(
                 Text(source.name, style="bold"),
                 Text(source.path, style="dim"),
-                Text("on", style="green") if source.ocr_enabled else Text("off", style="dim"),
+                Text("on", style="green") if source.ocr_enabled and is_ocr_installed() else Text("off", style="dim"),
                 self._file_count_cell(source),
                 self._size_cell(source),
                 key=str(source.id),
@@ -1569,6 +1573,9 @@ class FileManagerApp(App[None]):
     # Turning OCR on or off for a source
 
     def action_toggle_ocr(self) -> None:
+        if not is_ocr_installed():
+            self.notify(OCR_MISSING_MESSAGE, title="OCR is not installed", severity="warning")
+            return
         source = self._selected_source()
         if source is None or source.id is None:
             self.notify("Add or select a source first.", severity="warning")
@@ -1995,7 +2002,7 @@ def main() -> None:
     if arguments.web:
         run_server(arguments.port, not arguments.no_browser)
     else:
-        FileManagerApp().run()
+        FileManagerApp(get_default_database_path()).run()
 
 
 if __name__ == "__main__":

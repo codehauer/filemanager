@@ -13,7 +13,7 @@ import {VStack} from '@astryxdesign/core/VStack';
 import {Check, CornerLeftUp, Folder, FolderOpen, House, Plus, Save, X, type LucideIcon} from 'lucide-react';
 import {useState, type ReactNode} from 'react';
 
-import {request, sourcesQuery, type FolderListing, type Settings, type Source} from './api';
+import {OCR_MISSING_MESSAGE, request, sourcesQuery, useIsOcrInstalled, type FolderListing, type Settings, type Source} from './api';
 import {errorMessage, useNotify} from './components';
 
 interface FormDialogProps {
@@ -61,7 +61,9 @@ function FormDialog({title, subtitle, submitLabel, submitIcon, error, children, 
 export function AddSourceDialog({onClose}: {onClose: () => void}) {
   const [name, setName] = useState('');
   const [path, setPath] = useState('');
-  const [isOcrEnabled, setIsOcrEnabled] = useState(true);
+  const isOcrInstalled = useIsOcrInstalled();
+  const [isOcrWanted, setIsOcrWanted] = useState(true);
+  const isOcrEnabled = isOcrInstalled && isOcrWanted;
   const [error, setError] = useState<string>();
   const [isBrowsing, setIsBrowsing] = useState(false);
   const queryClient = useQueryClient();
@@ -116,9 +118,10 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
         />
         <CheckboxInput
           label="Read text in images (OCR)"
-          description="Makes indexing slower."
+          description={isOcrInstalled ? 'Makes indexing slower.' : OCR_MISSING_MESSAGE}
           value={isOcrEnabled}
-          onChange={setIsOcrEnabled}
+          isDisabled={!isOcrInstalled}
+          onChange={setIsOcrWanted}
         />
       </FormDialog>
       {isBrowsing && <FolderDialog start={path} onClose={() => setIsBrowsing(false)} onChoose={chooseFolder} />}

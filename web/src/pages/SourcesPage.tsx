@@ -11,7 +11,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {FolderPlus, Plus, RefreshCw} from 'lucide-react';
 import {useState} from 'react';
 
-import {activityQuery, sourcesQuery, type Source} from '../api';
+import {activityQuery, OCR_MISSING_MESSAGE, sourcesQuery, useIsOcrInstalled, type Source} from '../api';
 import {Centered, LoadError, StatCard} from '../components';
 import {AddSourceDialog} from '../dialogs';
 import {formatCount, formatSize, sum} from '../format';
@@ -24,6 +24,7 @@ export function SourcesPage() {
   const {data: activity} = useQuery(activityQuery);
   const [isAdding, setIsAdding] = useState(false);
   const startIndexing = useStartIndexing();
+  const isOcrInstalled = useIsOcrInstalled();
   const changeOcr = useChangeOcr();
 
   const addButton = (
@@ -61,8 +62,9 @@ export function SourcesPage() {
           label={`Read text in the images of ${source.name}`}
           isLabelHidden
           size="sm"
-          value={source.ocr_enabled}
-          isDisabled={findProgress(source) !== undefined}
+          value={isOcrInstalled && source.ocr_enabled}
+          isDisabled={!isOcrInstalled || findProgress(source) !== undefined}
+          disabledMessage={isOcrInstalled ? undefined : OCR_MISSING_MESSAGE}
           changeAction={enabled => changeOcr(source, enabled)}
         />
       ),

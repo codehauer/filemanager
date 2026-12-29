@@ -11,6 +11,10 @@ export interface Source {
   size_bytes: number;
 }
 
+export interface Features {
+  is_ocr_installed: boolean;
+}
+
 export interface IndexProgress {
   source_id: number;
   source_name: string;
@@ -170,6 +174,18 @@ export const sourcesQuery = queryOptions({
   queryKey: ['sources'],
   queryFn: () => request<Source[]>('GET', '/sources'),
 });
+
+export const OCR_MISSING_MESSAGE = 'OCR is not installed. Install filemanager with its ocr extra to read text in images.';
+
+const featuresQuery = queryOptions({
+  queryKey: ['features'],
+  queryFn: () => request<Features>('GET', '/features'),
+});
+
+/** Whether the server can read text in images. Assumed until it has answered. */
+export function useIsOcrInstalled(): boolean {
+  return useQuery(featuresQuery).data?.is_ocr_installed ?? true;
+}
 
 export const activityQuery = queryOptions({
   queryKey: ['activity'],

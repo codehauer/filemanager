@@ -17,13 +17,14 @@ import uvicorn
 
 from filemanager.crawler import MAX_FILE_SIZE
 from filemanager.database import (
-    add_source, create_tables, delete_source, get_copies, get_file, get_ntfy_settings, get_source_totals, get_sources,
-    get_totals_by_source, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr,
+    add_source, create_tables, delete_source, get_copies, get_default_database_path, get_file, get_ntfy_settings,
+    get_source_totals, get_sources, get_totals_by_source, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr,
 )
 from filemanager.dvd import is_handbrake_installed
 from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, NtfySettings, Source
 from filemanager.jobs import ConflictError, Jobs, Message, split_path
 from filemanager.notifications import is_valid_server_url, is_valid_topic
+from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
 from filemanager.tasks import (
     find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, has_other_copy, remove_file,
     show_in_file_manager, sources_overlap,
@@ -53,6 +54,9 @@ class NewSource(BaseModel):
 
 class OcrSetting(BaseModel):
     enabled: bool
+
+class Features(BaseModel):
+    is_ocr_installed: bool
 
 class IndexProgress(BaseModel):
     source_id: int
@@ -254,6 +258,12 @@ def read_activity(jobs: JobsDependency) -> Activity:
 def dismiss_notice(notice_id: int, jobs: JobsDependency) -> None:
     jobs.notices.pop(notice_id, None)
 
+# Optional features
+
+@api.get("/features")
+def read_features() -> Features:
+    return Features(is_ocr_installed=is_ocr_installed())
+
 # Sources
 
 @api.get("/sources")
@@ -272,7 +282,8 @@ def create_source(data: NewSource, connection: ConnectionDependency) -> SourceDa
     path = expand_path(raw_path)
     if not path.is_dir():
         raise HTTPException(422, f"{path} is not a directory.")
-    source = add_source(connection, Source(id=None, name=name, path=str(path), ocr_enabled=data.ocr_enabled))
+    ocr_enabled = data.ocr_enabled and is_ocr_installed()
+    source = add_source(connection, Source(id=None, name=name, path=str(path), ocr_enabled=ocr_enabled))
     return to_source_data(source, (0, 0))
 
 @api.delete("/sources/{source_id}", status_code=204)
@@ -284,6 +295,8 @@ def remove_source(source_id: int, connection: ConnectionDependency, jobs: JobsDe
 
 @api.put("/sources/{source_id}/ocr", status_code=204)
 def change_ocr(source_id: int, data: OcrSetting, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    if data.enabled and not is_ocr_installed():
+        raise HTTPException(409, OCR_MISSING_MESSAGE)
     with jobs.lock:
         source = find_source(connection, source_id)
         jobs.check_not_indexing(source)
@@ -524,7 +537,7 @@ def unknown_api_path(path: str) -> None:
 
 # The server
 
-def create_app(database_path: str = "database.db") -> FastAPI:
+def create_app(database_path: str) -> FastAPI:
     with closing(connect(database_path)) as connection:
         create_tables(connection)
     jobs = Jobs(database_path)
@@ -585,7 +598,7 @@ def add_server_arguments(parser: ArgumentParser) -> None:
 
 def run_server(port: int, open_browser: bool) -> None:
     """Runs the web app until it is quit with Ctrl+C."""
-    config = uvicorn.Config(create_app(), host="127.0.0.1", port=port, log_level="warning")
+    config = uvicorn.Config(create_app(get_default_database_path()), host="127.0.0.1", port=port, log_level="warning")
     socket = config.bind_socket()
     # The browser can connect from now on and just waits until the server has started.
     socket.listen()

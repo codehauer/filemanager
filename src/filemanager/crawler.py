@@ -9,7 +9,7 @@ from sqlite3 import Connection
 
 from filemanager.database import add_file, delete_files_by_path, get_file_paths, get_files_in_folder
 from filemanager.entities import File, IndexResult, Source
-from filemanager.ocr import get_image_text, is_image
+from filemanager.ocr import get_image_text, is_image, is_ocr_installed
 from filemanager.pdf import get_pdf_text, is_pdf
 
 ProgressCallback = Callable[[int, int], None]
@@ -25,10 +25,10 @@ WORKER_COUNT = os.process_cpu_count() or 1
 QUEUED_FILES_PER_WORKER = 2
 
 def extract_text(path: Path, source: Source) -> str | None:
-    """Returns the text of a PDF or, if OCR is enabled for the source, of an image. None for all other files."""
+    """Returns the text of a PDF or, if OCR is installed and enabled for the source, of an image. None for all other files."""
     if is_pdf(path):
         return get_pdf_text(path)
-    if source.ocr_enabled and is_image(path):
+    if source.ocr_enabled and is_image(path) and is_ocr_installed():
         return get_image_text(path)
     return None
 

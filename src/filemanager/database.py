@@ -1,7 +1,19 @@
 from dataclasses import replace
+from pathlib import Path
 from sqlite3 import Connection
 from filemanager.entities import DEFAULT_NTFY_SERVER, File, NtfySettings, SearchResult, Source
 from filemanager.search import create_snippet, parse_search, to_fts_query
+
+def get_default_database_path() -> str:
+    """
+    Returns where the index is stored, and creates the folder if it does not exist yet.
+
+    XDG_DATA_HOME is ignored on purpose. Sandboxed terminals, like the one of VS Code as a Flatpak, set it to a
+    folder of their own, so the index would depend on where the app was started.
+    """
+    folder = Path.home() / ".local" / "share" / "filemanager"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return str(folder / "database.db")
 
 statements = [
     """

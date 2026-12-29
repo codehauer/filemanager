@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import cache
+from importlib.util import find_spec
 import logging
 from pathlib import Path
 from threading import Lock
@@ -11,10 +12,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+OCR_MISSING_MESSAGE = "Install filemanager with its ocr extra to read text in images."
+
 IMAGE_SUFFIXES = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 
 # Sources are indexed in parallel threads, but they share one model that can only do one prediction at a time.
 _ocr_lock = Lock()
+
+@cache
+def is_ocr_installed() -> bool:
+    """Whether the optional packages for reading text in images are installed. Does not import them, which is slow."""
+    return all(find_spec(name) is not None for name in ("paddleocr", "paddle"))
 
 @cache
 def _get_ocr() -> PaddleOCR:

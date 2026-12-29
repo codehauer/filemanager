@@ -9,7 +9,7 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 - **Two interfaces**: a terminal app for the keyboard and a web app for the mouse, with the same features and the same index.
 - **Sources**: register any folder under a name. Type the path or pick it in a folder browser.
 - **Background indexing**: files are hashed in a background thread with a live progress bar, so the UI keeps responding. Several sources can be indexed at once.
-- **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file. Can be turned off per source.
+- **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file. Optional, and can be turned off per source.
 - **PDF text**: text in PDF files is extracted with [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) while indexing and stored with the file.
 - **Full text search**: search the text of the PDFs and images in a source while typing, with highlighted matches.
 - **Duplicate detection**: files count as duplicates when they have the same size and SHA-256 hash.
@@ -31,9 +31,11 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 ## Getting started
 
 ```sh
-uv sync
+uv sync --extra ocr
 uv run filemanager
 ```
+
+The `ocr` extra installs PaddleOCR, which reads text in images. It is large, so leave out `--extra ocr` if you do not need it. Everything else works without it, including reading text in PDFs.
 
 `uv run python -m filemanager.ui` works as well.
 
@@ -63,10 +65,14 @@ The server can only be reached from your own computer, and requests from other w
 To install the `filemanager` and `filemanager-web` commands for your user, so you can start them from anywhere, build the web app first and then run:
 
 ```sh
-uv tool install .
+uv tool install ".[ocr]"
 ```
 
-The index is stored in a SQLite file called `database.db` in the **current working directory**. It is created on first start. If you start the app from a different directory, you get a different (empty) index.
+Use `uv tool install .` to install it without OCR.
+
+The index is stored in a SQLite file, `~/.local/share/filemanager/database.db`. It is created on first start, and both apps use it no matter which directory you start them from.
+
+Earlier versions stored `database.db` in the directory the app was started from. To keep using such an index, quit the app and move the file to `~/.local/share/filemanager/`.
 
 ## Usage
 
@@ -165,7 +171,7 @@ These are for the terminal app.
 
 - Indexing walks the source folder recursively and stores each file's path, size and SHA-256 hash.
 - Files are hashed in parallel on all CPU cores. Reading text from images and PDFs still happens one file at a time.
-- Images (BMP, JPEG, PNG, TIFF, WebP) are also searched for text, unless OCR is turned off for the source. Changing the setting only affects images indexed afterwards. The OCR models are downloaded the first time an image is indexed. Large photos can take many seconds each.
+- Images (BMP, JPEG, PNG, TIFF, WebP) are also searched for text, unless OCR is not installed or turned off for the source. Installing OCR or changing the setting only affects images indexed afterwards. To read the images that are already in the index, reset it and index the source again. The OCR models are downloaded the first time an image is indexed. Large photos can take many seconds each.
 - Text is also extracted from PDFs, regardless of the OCR setting. Scanned PDFs without a text layer are stored without text.
 - The search uses SQLite's [FTS5](https://www.sqlite.org/fts5.html). A file has to contain all searched words. Words also match longer words that start with them (`rech` finds `Rechnung`), but not ones that only contain them. Case and accents are ignored, and `"quoted phrases"` have to match exactly. The best 100 matches are shown.
 - Files larger than **100 MiB** are skipped. They are missing from the statistics too, which mostly affects videos.
@@ -235,7 +241,7 @@ web/src/
 Type checking uses pyright in strict mode:
 
 ```sh
-uv run pyright
+uv run --extra ocr pyright
 npm --prefix web run typecheck
 ```
 

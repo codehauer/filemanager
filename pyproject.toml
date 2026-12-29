@@ -1,5 +1,6 @@
 [project]
 name = "filemanager"
+license = "MIT"
 version = "0.1.0"
 description = "Terminal and web app for finding and deleting duplicate files"
 readme = "README.md"
@@ -11,12 +12,16 @@ classifiers = [
 ]
 dependencies = [
     "fastapi>=0.170.2",
-    "paddleocr>=3.8.0",
-    "paddlepaddle>=3.3.1",
     "pypdfium2>=5.16.0",
     "textual>=8.2.8",
     "textual-fspicker>=1.1.0",
     "uvicorn>=0.58.0",
+]
+
+[project.optional-dependencies]
+ocr = [
+    "paddleocr>=3.8.0",
+    "paddlepaddle>=3.3.1",
 ]
 
 [dependency-groups]
