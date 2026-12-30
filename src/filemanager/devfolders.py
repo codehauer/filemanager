@@ -10,7 +10,8 @@ from threading import Event
 
 from filemanager.crawler import remove_missing_files
 from filemanager.entities import DevFolder, Source
-from filemanager.remote import RemoteDrive, RemoteDrives, RemoteEntry, RemoteError
+from filemanager.remote import RemoteDrives, open_drive
+from filemanager.remotedrive import RemoteDrive, RemoteEntry, RemoteError
 
 GIT_FOLDER = ".git"
 
@@ -110,7 +111,7 @@ def find_dev_folders(source: Source, stopped: Event | None = None) -> Iterator[D
     A search on a server finds everything at once at the end. It raises a StoppedError soon after stopped is set.
     """
     if source.remote is not None:
-        with RemoteDrive(source.remote) as drive:
+        with open_drive(source.remote) as drive:
             yield from _find_remote_dev_folders(drive, source, stopped)
         return
 

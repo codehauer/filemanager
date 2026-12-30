@@ -20,11 +20,11 @@ from filemanager.database import (
     get_source_totals, get_sources, get_totals_by_source, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr,
 )
 from filemanager.dvd import is_handbrake_installed
-from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, NtfySettings, RemoteLogin, Source
+from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, NtfySettings, RemoteLogin, RemoteProtocol, Source
 from filemanager.jobs import ConflictError, Jobs, Message, split_path
 from filemanager.notifications import is_valid_server_url, is_valid_topic
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
-from filemanager.remote import DEFAULT_PORT as DEFAULT_SSH_PORT, UnknownHostKeyError, check_remote_folder, forget_unused_password
+from filemanager.remote import UnknownHostKeyError, check_remote_folder, clean_host, forget_unused_password
 from filemanager.remotelog import remote_log
 from filemanager.tasks import (
     delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_file as show_file_of_source, sources_overlap,
@@ -50,11 +50,12 @@ class SourceData(BaseModel):
     size_bytes: int
 
 class NewRemote(BaseModel):
+    protocol: RemoteProtocol
     host: str
-    port: int = Field(DEFAULT_SSH_PORT, ge=1, le=65535)
+    port: int = Field(ge=1, le=65535)
     username: str
     password: str = ""
-    """Empty to log in with an SSH key."""
+    """Empty to log in with an SSH key. Always needed for Nextcloud."""
     trusted_fingerprint: str | None = None
     """Set once the user has confirmed the key of an unknown server."""
 
@@ -335,10 +336,16 @@ def create_source(data: NewSource, connection: ConnectionDependency) -> SourceDa
     return to_source_data(source, (0, 0))
 
 def create_remote_source(name: str, path: str, reads_text: bool, remote: NewRemote) -> Source:
-    host, username = remote.host.strip(), remote.username.strip()
+    try:
+        host = clean_host(remote.protocol, remote.host)
+    except OSError as error:
+        raise HTTPException(422, str(error)) from error
+    username = remote.username.strip()
     if not host or not username:
         raise HTTPException(422, "Please enter the server and the user name.")
-    login = RemoteLogin(host, remote.port, username, uses_password=bool(remote.password))
+    if remote.protocol == "webdav" and not remote.password:
+        raise HTTPException(422, "Please enter an app password.")
+    login = RemoteLogin(host, remote.port, username, uses_password=bool(remote.password), protocol=remote.protocol)
     folder = check_remote_folder(login, path, remote.password or None, remote.trusted_fingerprint)
     return Source(id=None, name=name, path=folder, ocr_enabled=reads_text, remote=login)
 

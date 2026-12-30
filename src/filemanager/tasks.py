@@ -12,7 +12,7 @@ from filemanager.crawler import hash_file
 from filemanager.database import find_duplicates, find_shared_files, delete_file, get_copies, get_file_sizes, get_source_totals, get_sources
 from filemanager.entities import DeletionResult, File, FileTypeStats, IndexResult, IndexSummary, RemoteLogin, Source
 from filemanager.filetypes import get_file_type, get_suffix
-from filemanager.remote import RemoteDrives, get_server_name, is_storage_box
+from filemanager.remote import RemoteDrives, get_server_name, is_storage_box, is_storage_share
 
 def find_file_duplicates(connection: Connection, source: Source) -> list[list[File]]:
     """
@@ -111,6 +111,17 @@ NETWORK_FILE_SYSTEMS = {"9p", "afs", "ceph", "cifs", "davfs", "fuse", "nfs", "nf
 NO_COPY_MESSAGE = "No identical copy was found on disk. Index again to update the list."
 SAME_DRIVE_MESSAGE = "The only copy is on a mounted network drive, which could be the same file."
 SAME_SERVER_MESSAGE = "The only copy could be the same file, because both logins lead to the same server."
+UNKNOWN_SERVER_MESSAGE = "The only copy could be the same file, because both logins could lead to the same server."
+MOUNTED_MESSAGE = "The only copy could be the same file, because Nextcloud gets one of them from another drive or a share."
+SYNCED_MESSAGE = "The only copy is in a folder that is synchronized with Nextcloud, so both would be deleted."
+
+def is_synced_with_nextcloud(path: Path) -> bool:
+    """Whether a file is in a folder of the Nextcloud app for desktops, which passes on deletions to the server."""
+    # The app keeps its database in the topmost folder that it synchronizes.
+    return any(
+        next(folder.glob(pattern), None) is not None
+        for folder in path.resolve().parents for pattern in (".sync_*.db", "._sync_*.db")
+    )
 
 @dataclass
 class _KnownHash:
@@ -177,18 +188,33 @@ class CopyChecker:
         remote, other_remote = self.get_remote(file), self.get_remote(other)
         if remote is None or other_remote is None:
             local = file if remote is None else other
-            return SAME_DRIVE_MESSAGE if is_network_mount(Path(local.path)) else None
+            if is_network_mount(Path(local.path)):
+                return SAME_DRIVE_MESSAGE
+            login = remote or other_remote
+            if login is not None and login.protocol == "webdav" and is_synced_with_nextcloud(Path(local.path)):
+                return SYNCED_MESSAGE
+            return self._find_mounted_file(file, other)
         if remote == other_remote:
-            # A folder could have been replaced by a link to the one with the copy.
-            drive = self._drives.get(remote)
-            return NO_COPY_MESSAGE if drive.resolve(file.path) == drive.resolve(other.path) else None
+            return NO_COPY_MESSAGE if self._drives.get(remote).is_same_file(file.path, other.path) else None
         if get_server_name(remote) == get_server_name(other_remote):
             return SAME_SERVER_MESSAGE
         if is_storage_box(remote) and is_storage_box(other_remote):
             return None  # Different ones, but several of them can have the same key.
+        if remote.protocol != other_remote.protocol:
+            if not any(is_storage_box(login) or is_storage_share(login) for login in (remote, other_remote)):
+                return UNKNOWN_SERVER_MESSAGE
+            return self._find_mounted_file(file, other)
         # One server can have several names.
         is_same = self._drives.get(remote).fingerprint == self._drives.get(other_remote).fingerprint
-        return SAME_SERVER_MESSAGE if is_same else None
+        return SAME_SERVER_MESSAGE if is_same else self._find_mounted_file(file, other)
+
+    def _find_mounted_file(self, *files: File) -> str | None:
+        """Returns a reason if a server gets one of the files from another place, which could be where the other one is."""
+        for file in files:
+            remote = self.get_remote(file)
+            if remote is not None and self._drives.get(remote).is_from_elsewhere(file.path):
+                return MOUNTED_MESSAGE
+        return None
 
     def _get_state(self, file: File) -> tuple[int, float]:
         """Returns the current size of a file and when it was changed. Raises an OSError if it is not a file anymore."""
@@ -262,12 +288,19 @@ def delete_duplicates(
     return result
 
 def show_file(file: File, source: Source) -> None:
-    """Shows a file of a source in the desktop's file manager. For a remote source, its folder is opened over SFTP."""
+    """
+    Shows a file of a source in the desktop's file manager.
+
+    For a remote source, its folder is opened over SFTP, or in the browser if it is in a Nextcloud.
+    """
     if source.remote is None:
         show_in_file_manager(Path(file.path))
         return
     host = f"[{source.remote.host}]" if ":" in source.remote.host else source.remote.host
     folder = quote(str(PurePosixPath(file.path).parent), safe="/")
+    if source.remote.protocol == "webdav":
+        open_folder(f"https://{host}:{source.remote.port}/index.php/apps/files/?dir={folder}")
+        return
     open_folder(f"sftp://{quote(source.remote.username, safe='')}@{host}:{source.remote.port}{folder}")
 
 def show_in_file_manager(path: Path) -> None:

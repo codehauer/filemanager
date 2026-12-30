@@ -13,7 +13,8 @@ from filemanager.database import add_file, delete_files_by_path, get_file_paths,
 from filemanager.entities import File, IndexResult, RemoteLogin, Source, StoppedError
 from filemanager.ocr import get_image_text, is_image, is_ocr_installed
 from filemanager.pdf import get_pdf_text, is_pdf
-from filemanager.remote import HashError, RemoteDrive, RemoteEntry
+from filemanager.remote import open_drive
+from filemanager.remotedrive import HashError, RemoteDrive, RemoteEntry
 
 ProgressCallback = Callable[[int, int], None]
 """Called with (files done, total files) while indexing."""
@@ -179,7 +180,7 @@ def index_files(
         raise ValueError("source must be saved with add_source before indexing")
 
     if source.remote is not None:
-        with RemoteDrive(source.remote) as drive:
+        with open_drive(source.remote) as drive:
             try:
                 remote_files = {entry.path: entry for entry in list_remote_files(drive, source.path, stopped)}
             except FileNotFoundError as error:

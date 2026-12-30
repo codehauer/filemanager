@@ -14,7 +14,7 @@ import {VStack} from '@astryxdesign/core/VStack';
 import {Check, CornerLeftUp, Folder, FolderOpen, House, KeyRound, Plus, Save, X, type LucideIcon} from 'lucide-react';
 import {useState, type ReactNode} from 'react';
 
-import {ApiError, OCR_MISSING_MESSAGE, request, sourcesQuery, useIsOcrInstalled, type FolderListing, type Settings, type Source} from './api';
+import {ApiError, OCR_MISSING_MESSAGE, request, sourcesQuery, useIsOcrInstalled, type FolderListing, type RemoteProtocol, type Settings, type Source} from './api';
 import {ConfirmDialog, errorMessage, useNotify} from './components';
 
 interface FormDialogProps {
@@ -59,13 +59,17 @@ function FormDialog({title, subtitle, submitLabel, submitIcon, error, children, 
   );
 }
 
+const DEFAULT_PORTS: Record<RemoteProtocol, string> = {ssh: '23', webdav: '443'};
+
 export function AddSourceDialog({onClose}: {onClose: () => void}) {
   const [name, setName] = useState('');
   const [path, setPath] = useState('');
   const isOcrInstalled = useIsOcrInstalled();
   const [isOcrWanted, setIsOcrWanted] = useState(true);
   const isOcrEnabled = isOcrInstalled && isOcrWanted;
-  const [isRemote, setIsRemote] = useState(false);
+  const [location, setLocation] = useState<'local' | RemoteProtocol>('local');
+  const isRemote = location !== 'local';
+  const isNextcloud = location === 'webdav';
   const [remote, setRemote] = useState({host: '', port: '23', username: '', password: ''});
   const [isReadingText, setIsReadingText] = useState(false);
   const [fingerprint, setFingerprint] = useState<string>();
@@ -87,7 +91,7 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
         name,
         path,
         ocr_enabled: isRemote ? isReadingText : isOcrEnabled,
-        remote: isRemote ? {...remote, port, trusted_fingerprint: trustedFingerprint} : undefined,
+        remote: isRemote ? {...remote, protocol: location, port, trusted_fingerprint: trustedFingerprint} : undefined,
       });
       await queryClient.invalidateQueries(sourcesQuery);
       onClose();
@@ -125,14 +129,19 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
       >
         <SegmentedControl
           label="Where the folder is"
-          value={isRemote ? 'remote' : 'local'}
+          value={location}
           onChange={value => {
-            setIsRemote(value === 'remote');
+            const chosen = value as typeof location;
+            setLocation(chosen);
+            if (chosen !== 'local') {
+              setRemote({...remote, port: DEFAULT_PORTS[chosen]});
+            }
             setError(undefined);
           }}
         >
           <SegmentedControlItem value="local" label="This computer" />
-          <SegmentedControlItem value="remote" label="Remote drive (SSH)" />
+          <SegmentedControlItem value="ssh" label="SSH / Storage Box" />
+          <SegmentedControlItem value="webdav" label="Nextcloud / Storage Share" />
         </SegmentedControl>
         {isRemote && (
           <>
@@ -140,7 +149,7 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
               <div className="grow">
                 <TextInput
                   label="Server"
-                  placeholder="e.g. u12345.your-storagebox.de"
+                  placeholder={isNextcloud ? 'e.g. nx12345.your-storageshare.de' : 'e.g. u12345.your-storagebox.de'}
                   value={remote.host}
                   onChange={host => setRemote({...remote, host})}
                 />
@@ -149,14 +158,18 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
             </HStack>
             <TextInput
               label="User name"
-              placeholder="e.g. u12345"
+              placeholder={isNextcloud ? 'Your user name in Nextcloud' : 'e.g. u12345'}
               value={remote.username}
               onChange={username => setRemote({...remote, username})}
             />
             <TextInput
-              label="Password"
+              label={isNextcloud ? 'App password' : 'Password'}
               type="password"
-              description="Leave empty to use your SSH key. Passwords are kept in the keyring of your system."
+              description={
+                isNextcloud
+                  ? 'Create one in Nextcloud in the security settings of your account. It is kept in the keyring of your system.'
+                  : 'Leave empty to use your SSH key. Passwords are kept in the keyring of your system.'
+              }
               value={remote.password}
               onChange={password => setRemote({...remote, password})}
               onEnter={() => void submit()}
@@ -167,7 +180,7 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
           <div className="grow">
             <TextInput
               label="Folder"
-              placeholder={isRemote ? 'Leave empty for the home folder' : 'e.g. ~/Downloads'}
+              placeholder={isRemote ? (isNextcloud ? 'Leave empty for all files' : 'Leave empty for the home folder') : 'e.g. ~/Downloads'}
               value={path}
               onChange={setPath}
               onEnter={() => void submit()}
@@ -185,7 +198,11 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
         {isRemote ? (
           <CheckboxInput
             label="Read text in PDFs and images"
-            description="Needed for searching. Downloads these files one by one while indexing. Nothing else is downloaded."
+            description={
+              isNextcloud
+                ? 'Needed for searching. Downloads these files one by one while indexing. Others are only downloaded if the server cannot hash them.'
+                : 'Needed for searching. Downloads these files one by one while indexing. Nothing else is downloaded.'
+            }
             value={isReadingText}
             onChange={setIsReadingText}
           />

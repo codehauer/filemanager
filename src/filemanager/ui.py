@@ -17,7 +17,7 @@ from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
-from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList, ProgressBar, SelectionList, Static, Tree
+from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList, ProgressBar, RadioButton, RadioSet, SelectionList, Static, Tree
 from textual.widgets.option_list import Option
 from textual.widgets.selection_list import Selection
 from textual.widgets.tree import TreeNode
@@ -28,12 +28,12 @@ from filemanager.crawler import index_files
 from filemanager.database import add_source, create_tables, delete_source, get_default_database_path, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
 from filemanager.devfolders import GIT_FOLDER, delete_dev_folder, find_dev_folders
 from filemanager.dvd import DvdConverter, find_dvd_folders, is_handbrake_installed, read_dvd
-from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, IndexSummary, NtfySettings, RemoteLogin, SearchResult, Source, StoppedError
+from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, IndexSummary, NtfySettings, RemoteLogin, RemoteProtocol, SearchResult, Source, StoppedError
 from filemanager.filetypes import OTHER
 from filemanager.formatting import format_duration, format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
-from filemanager.remote import DEFAULT_PORT, RemoteDrives, UnknownHostKeyError, check_remote_folder, forget_unused_password
+from filemanager.remote import DEFAULT_PORTS, RemoteDrives, UnknownHostKeyError, check_remote_folder, clean_host, forget_unused_password
 from filemanager.remotelog import RemoteLogEntry, remote_log
 from filemanager.tasks import delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_file, sources_overlap, summarize_indexing
 from filemanager.web import add_server_arguments, run_server
@@ -159,6 +159,7 @@ class AddSourceScreen(ModalScreen[Source | None]):
     }
 
     #error {
+        width: 100%;
         color: $error;
         height: auto;
         margin-top: 1;
@@ -200,16 +201,19 @@ class AddSourceScreen(ModalScreen[Source | None]):
             yield Label("A source is a folder whose files get indexed.", id="dialog-hint")
             yield Label("Name", classes="field-label")
             yield Input(placeholder="e.g. Local Downloads Folder", id="name")
-            yield Checkbox("On a remote drive (SSH), like a Hetzner Storage Box", value=False, id="is-remote")
+            yield Checkbox("On a remote drive (SSH or Nextcloud)", value=False, id="is-remote")
             with Vertical(id="remote-fields") as remote_fields:
                 remote_fields.display = False
+                with RadioSet(id="protocol"):
+                    yield RadioButton("SSH, like a Storage Box", value=True)
+                    yield RadioButton("Nextcloud, like a Storage Share", id="is-webdav")
                 with Horizontal():
                     with Vertical(id="host-field"):
                         yield Label("Server", classes="field-label")
                         yield Input(placeholder="u12345.your-storagebox.de", id="host")
                     with Vertical(id="port-field"):
                         yield Label("Port", classes="field-label")
-                        yield Input(str(DEFAULT_PORT), type="integer", id="port")
+                        yield Input(str(DEFAULT_PORTS["ssh"]), type="integer", id="port")
                 with Horizontal():
                     with Vertical(id="username-field"):
                         yield Label("User name", classes="field-label")
@@ -243,6 +247,19 @@ class AddSourceScreen(ModalScreen[Source | None]):
         self.query_one("#path", Input).placeholder = "empty for the home folder" if event.value else "e.g. ~/Downloads"
         self.query_one("#error", Label).update("")
 
+    @property
+    def _protocol(self) -> RemoteProtocol:
+        return "webdav" if self.query_one("#is-webdav", RadioButton).value else "ssh"
+
+    @on(RadioSet.Changed, "#protocol")
+    def _protocol_changed(self) -> None:
+        is_webdav = self._protocol == "webdav"
+        self.query_one("#port", Input).value = str(DEFAULT_PORTS[self._protocol])
+        self.query_one("#host", Input).placeholder = "nx12345.your-storageshare.de" if is_webdav else "u12345.your-storagebox.de"
+        self.query_one("#username", Input).placeholder = "your Nextcloud user" if is_webdav else "u12345"
+        self.query_one("#password", Input).placeholder = "an app password" if is_webdav else "empty to use your SSH key"
+        self.query_one("#error", Label).update("")
+
     @on(Button.Pressed, "#add")
     @on(Input.Submitted)
     def submit(self) -> None:
@@ -273,21 +290,29 @@ class AddSourceScreen(ModalScreen[Source | None]):
     # Remote drives
 
     def _submit_remote(self, name: str, path: str, trusted_fingerprint: str | None = None) -> None:
-        host = self.query_one("#host", Input).value.strip()
+        protocol = self._protocol
         username = self.query_one("#username", Input).value.strip()
         port = self.query_one("#port", Input).value.strip()
         password = self.query_one("#password", Input).value
         error = self.query_one("#error", Label)
+        try:
+            host = clean_host(protocol, self.query_one("#host", Input).value)
+        except OSError as problem:
+            error.update(f"✖ {problem}")
+            return
         if not host or not username:
             error.update("✖ Please enter the server and the user name.")
             return
         if not port.isdecimal() or not 1 <= int(port) <= 65535:
             error.update("✖ Please enter a port between 1 and 65535.")
             return
+        if protocol == "webdav" and not password:
+            error.update("✖ Please enter an app password. You can create one in the security settings of Nextcloud.")
+            return
 
         source = Source(
             id=None, name=name, path=path, ocr_enabled=self.query_one("#read-text", Checkbox).value,
-            remote=RemoteLogin(host, int(port), username, uses_password=bool(password)),
+            remote=RemoteLogin(host, int(port), username, uses_password=bool(password), protocol=protocol),
         )
         self._set_connecting(True)
         error.update(f"Connecting to {host}…")
@@ -1667,7 +1692,7 @@ class SourceStats:
 
 
 class RemoteConsole(VerticalScroll):
-    """Shows the commands and SFTP requests on servers. It is added below whichever screen is open."""
+    """Shows the commands and requests on servers. It is added below whichever screen is open."""
 
     DEFAULT_CSS = """
     RemoteConsole {
@@ -1692,7 +1717,7 @@ class RemoteConsole(VerticalScroll):
         yield Static(id="remote-log")
 
     def on_mount(self) -> None:
-        self.border_title = "❯ SSH console"
+        self.border_title = "❯ Server console"
         self.border_subtitle = "F12 hide"
         self._shown: list[RemoteLogEntry] | None = None
         self._refresh_entries()
@@ -1807,9 +1832,9 @@ class FileManagerApp(App[None]):
         Binding("r", "reset_source", "Reset index"),
         Binding("x,delete", "delete_source", "Delete source"),
         Binding("comma", "settings", "Settings"),
-        Binding("l", "toggle_console", "SSH console"),
+        Binding("l", "toggle_console", "Server console"),
         # With priority it also works on the other screens, which do not pass on their keys to the app.
-        Binding("f12", "toggle_console", "SSH console", show=False, priority=True),
+        Binding("f12", "toggle_console", "Server console", show=False, priority=True),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -1836,7 +1861,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates · c compare · t statistics · s search · f dev folders · v DVDs · o OCR · r reset · x delete · , settings · l SSH console"
+            panel.border_subtitle = "a add · i index · d duplicates · c compare · t statistics · s search · f dev folders · v DVDs · o OCR · r reset · x delete · , settings · l server console"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(

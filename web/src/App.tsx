@@ -30,7 +30,7 @@ export function App() {
       footer={
         <>
           <SideNavItem
-            label={isConsoleOpen ? 'Hide SSH console' : 'Show SSH console'}
+            label={isConsoleOpen ? 'Hide server console' : 'Show server console'}
             icon={SquareTerminal}
             onClick={() => setIsConsoleOpen(!isConsoleOpen)}
           />

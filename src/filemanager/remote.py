@@ -1,13 +1,12 @@
 """
-Access to drives on other computers over SSH, like a Hetzner Storage Box.
+Access to drives on other computers. This module has the one over SSH, like for a Hetzner Storage Box.
 
 Files are listed and hashed by commands on the server, so that they do not have to be downloaded. Everything else uses SFTP.
 """
 
-from collections.abc import Callable, Container, Generator, Iterable, Iterator
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from collections.abc import Container, Generator, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
 import errno
 import logging
 from pathlib import Path, PurePosixPath
@@ -19,20 +18,23 @@ import stat
 from threading import Event, Lock
 from types import TracebackType
 from typing import Self
+from urllib.parse import urlsplit
 
 import keyring
 from keyring.errors import KeyringError, PasswordDeleteError
 import paramiko
 
-from filemanager.entities import RemoteLogin, Source, StoppedError
+from filemanager.entities import RemoteLogin, RemoteProtocol, Source, StoppedError
+from filemanager.remotedrive import STOP_INTERVAL, ChooseFolders, RemoteDrive, RemoteEntry, RemoteError, create_hash_error
 from filemanager.remotelog import remote_log
+from filemanager.webdav import WebDavDrive
 
 logger = logging.getLogger(__name__)
 # Paramiko reports lost connections with a traceback in the log, which would end up in the middle of the UI.
 logging.getLogger("paramiko").setLevel(logging.CRITICAL)
 
-DEFAULT_PORT = 23
-"""The port on which Storage Boxes run commands. On port 22 they only offer SFTP."""
+DEFAULT_PORTS: dict[RemoteProtocol, int] = {"ssh": 23, "webdav": 443}
+"""Port 23 is the one on which Storage Boxes run commands. On port 22 they only offer SFTP."""
 
 KEYRING_SERVICE = "filemanager"
 
@@ -49,14 +51,6 @@ UNKNOWN_COMMAND = 127
 
 CONNECT_TIMEOUT = 20
 SFTP_TIMEOUT = 60
-# How often to check whether to stop while waiting for the server, in seconds.
-STOP_INTERVAL = 0.3
-
-class RemoteError(OSError):
-    """Something went wrong with the connection or on the server."""
-
-class HashError(RemoteError):
-    """The server could not hash some of the files."""
 
 class UnknownHostKeyError(RemoteError):
     """The server was never connected to before, so the user has to check that it is the right one."""
@@ -65,31 +59,11 @@ class UnknownHostKeyError(RemoteError):
         super().__init__(f"The identity of {host} is not known yet. Its key has the fingerprint {fingerprint}.")
         self.fingerprint = fingerprint
 
-@dataclass(frozen=True)
-class RemoteEntry:
-    """A file, folder or anything else in a folder on the server."""
-    path: str
-    mode: int
-    size_bytes: int
-    modified: int
-
-    @property
-    def name(self) -> str:
-        return posixpath.basename(self.path)
-
-    @property
-    def is_file(self) -> bool:
-        return stat.S_ISREG(self.mode)
-
-    @property
-    def is_folder(self) -> bool:
-        """False for symbolic links to folders."""
-        return stat.S_ISDIR(self.mode)
-
 # Passwords
 
 def _keyring_name(login: RemoteLogin) -> str:
-    return f"{login.username}@{login.host}:{login.port}"
+    name = f"{login.username}@{login.host}:{login.port}"
+    return name if login.protocol == "ssh" else f"{login.protocol}:{name}"
 
 def save_password(login: RemoteLogin, password: str) -> None:
     try:
@@ -119,6 +93,21 @@ def forget_password(login: RemoteLogin) -> None:
 # Finding out whether two logins lead to the same server
 
 _STORAGE_BOX = re.compile(r"(u\d+)(-sub\d+)?\.your-storagebox\.de")
+_STORAGE_SHARE = re.compile(r"[^.]+\.your-storageshare\.de")
+
+def clean_host(protocol: RemoteProtocol, host: str) -> str:
+    """Returns the name of a server from what the user entered. For Nextcloud, that is often copied from the browser."""
+    host = host.strip()
+    if protocol == "ssh" or not host:
+        return host
+    try:
+        parts = urlsplit(host if "://" in host else f"https://{host}")
+        name, port = parts.hostname, parts.port
+    except ValueError:
+        name = port = None
+    if not name or port is not None:
+        raise RemoteError("Please enter the server like nx12345.your-storageshare.de, without a port.")
+    return name
 
 def _read_ssh_config(host: str) -> paramiko.SSHConfigDict:
     """Returns the settings for a host from ~/.ssh/config, where it can be an alias."""
@@ -132,16 +121,21 @@ def _read_ssh_config(host: str) -> paramiko.SSHConfigDict:
 
 def get_server_name(login: RemoteLogin) -> str:
     """Returns a name for the server of a login. Sub-accounts of a Storage Box share the files of its main account."""
-    try:
-        host = _read_ssh_config(login.host)["hostname"]
-    except RemoteError:
-        host = login.host
+    host = login.host
+    if login.protocol == "ssh":
+        try:
+            host = _read_ssh_config(login.host)["hostname"]
+        except RemoteError:
+            pass
     host = host.lower().rstrip(".")
     match = _STORAGE_BOX.fullmatch(host)
     return f"{match[1]}.your-storagebox.de" if match else host
 
 def is_storage_box(login: RemoteLogin) -> bool:
-    return _STORAGE_BOX.fullmatch(get_server_name(login)) is not None
+    return login.protocol == "ssh" and _STORAGE_BOX.fullmatch(get_server_name(login)) is not None
+
+def is_storage_share(login: RemoteLogin) -> bool:
+    return login.protocol == "webdav" and _STORAGE_SHARE.fullmatch(get_server_name(login)) is not None
 
 # Connecting
 
@@ -164,8 +158,6 @@ class _HostKeyPolicy(paramiko.MissingHostKeyPolicy):
         client.save_host_keys(str(path))
 
 def _connect(login: RemoteLogin, password: str | None, trusted_fingerprint: str | None) -> paramiko.SSHClient:
-    if password is None and login.uses_password:
-        password = load_password(login)
     config = _read_ssh_config(login.host)
 
     client = paramiko.SSHClient()
@@ -284,12 +276,12 @@ def parse_list_line(folder: str, line: bytes) -> RemoteEntry | None:
         return None
     return RemoteEntry(posixpath.join(folder, text), _FILE_TYPES[kind], int(size), int(modified))
 
-class RemoteDrive:
-    """One connection to a server. Its methods can be used by several threads at once."""
+class SshDrive(RemoteDrive):
+    """One SSH connection to a server."""
 
     def __init__(self, login: RemoteLogin, password: str | None = None, trusted_fingerprint: str | None = None) -> None:
-        self.login = login
-        method = "password" if password is not None or login.uses_password else "SSH key"
+        super().__init__(login)
+        method = "password" if password is not None else "SSH key"
         with remote_log.record(str(login), f"connect to port {login.port} with {method}"):
             self._client = _connect(login, password, trusted_fingerprint)
         self._sftp_lock = Lock()
@@ -297,12 +289,6 @@ class RemoteDrive:
         self._sftp_limit = SFTP_CHANNELS
         # An SFTP channel can only be used by one thread at a time. None means that one was closed.
         self._sftp_free: LifoQueue[paramiko.SFTPClient | None] = LifoQueue()
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None) -> None:
-        self.close()
 
     def close(self) -> None:
         self._client.close()
@@ -314,7 +300,6 @@ class RemoteDrive:
 
     @property
     def fingerprint(self) -> str:
-        """The fingerprint of the server's key."""
         return self._transport().get_remote_server_key().fingerprint
 
     def _transport(self) -> paramiko.Transport:
@@ -389,37 +374,24 @@ class RemoteDrive:
                     self._sftp_free.put(None)  # Wakes up a thread that waits for a channel, so that it opens a new one.
 
     def resolve(self, path: str) -> str:
-        """Returns the absolute path without symbolic links. Relative paths start in the home folder of the user."""
         with self._sftp("realpath", path) as sftp:
             return posixpath.normpath(sftp.normalize(path))
 
     def get_entry(self, path: str) -> RemoteEntry:
-        """Raises a FileNotFoundError if there is nothing at this path. Symbolic links are not followed."""
         with self._sftp("lstat", path) as sftp:
             return _to_entry(path, sftp.lstat(path))
 
-    def is_missing(self, path: str) -> bool:
-        """Whether there is no file at this path anymore. False if that cannot be determined, like without permission."""
-        try:
-            return not self.get_entry(path).is_file
-        except (FileNotFoundError, NotADirectoryError):
-            return True
-        except PermissionError:
-            return False
+    def is_same_file(self, first: str, second: str) -> bool:
+        # A folder could have been replaced by a link to another one.
+        return self.resolve(first) == self.resolve(second)
 
     def list_folder(self, path: str) -> list[RemoteEntry]:
         with self._sftp("ls", path) as sftp:
             return [_to_entry(posixpath.join(path, item.filename), item) for item in sftp.listdir_attr(path)]
 
     def walk(
-        self, folder: str, choose_folders: Callable[[str, list[RemoteEntry]], Iterable[RemoteEntry]], stopped: Event | None = None,
+        self, folder: str, choose_folders: ChooseFolders, stopped: Event | None = None,
     ) -> Iterator[tuple[str, list[RemoteEntry]]]:
-        """
-        Lists a folder and the ones below it. Each folder comes after the one it is in, but otherwise in any order.
-
-        choose_folders gets each folder with its content and returns the folders in it to continue with.
-        Folders below the first one that cannot be read, or have just been deleted, are left out.
-        """
         # One command lists everything, while SFTP needs several requests for each folder. SFTP is still used for the
         # folders that were not in the output, so nothing is missing if the command does not work, or only partly.
         missing = {folder}
@@ -428,7 +400,7 @@ class RemoteDrive:
             missing.update(entry.path for entry in choose_folders(path, entries))
             yield path, entries
         if missing:
-            yield from self._walk_with_sftp(folder, sorted(missing), choose_folders, stopped)
+            yield from self._walk_folders(folder, sorted(missing), choose_folders, stopped)
 
     def _list_with_command(
         self, folder: str, wanted: Container[str], stopped: Event | None,
@@ -483,32 +455,6 @@ class RemoteDrive:
                 log_entry.detail = f"{count:,} files and folders, exit code {exit_code}: {text}"
                 log_entry.status = "failed"
 
-    def _walk_with_sftp(
-        self, root: str, folders: list[str], choose_folders: Callable[[str, list[RemoteEntry]], Iterable[RemoteEntry]],
-        stopped: Event | None,
-    ) -> Iterator[tuple[str, list[RemoteEntry]]]:
-        """Lists folders and the ones below them, several at once."""
-        executor = ThreadPoolExecutor(SFTP_CHANNELS, thread_name_prefix="remote-list")
-        try:
-            pending: dict[Future[list[RemoteEntry]], str] = {executor.submit(self.list_folder, path): path for path in folders}
-            while pending:
-                done, _ = wait(pending, STOP_INTERVAL, FIRST_COMPLETED)
-                if stopped is not None and stopped.is_set():
-                    raise StoppedError
-                for future in done:
-                    path = pending.pop(future)
-                    try:
-                        entries = future.result()
-                    except (FileNotFoundError, PermissionError):
-                        if path == root:
-                            raise
-                        continue
-                    for entry in choose_folders(path, entries):
-                        pending[executor.submit(self.list_folder, entry.path)] = entry.path
-                    yield path, entries
-        finally:
-            executor.shutdown(wait=True, cancel_futures=True)
-
     def download(self, path: str, target: Path) -> None:
         with self._sftp("get", path) as sftp:
             sftp.get(path, str(target))
@@ -534,7 +480,7 @@ class RemoteDrive:
             self._transport()  # Raises a better error if the connection was lost.
             raise RemoteError(
                 f"{self.login.host} does not run commands on port {self.login.port}. On a Hetzner Storage Box, "
-                f"turn on SSH support in the Hetzner Console and use port {DEFAULT_PORT}."
+                f"turn on SSH support in the Hetzner Console and use port {DEFAULT_PORTS['ssh']}."
             ) from error
 
     def _run(self, arguments: list[str], expects_failure: bool = False) -> tuple[int, str]:
@@ -555,20 +501,13 @@ class RemoteDrive:
                     entry.status = "failed"
         return exit_code, text
 
-    def check_commands(self, folder: str) -> None:
-        """Raises a RemoteError if the server cannot hash files."""
+    def check_hashing(self, folder: str) -> None:
         # Fails for a folder, but in a different way than an unknown command.
         exit_code, text = self._run(["sha256sum", "--", folder], expects_failure=True)
         if exit_code == UNKNOWN_COMMAND:
             raise RemoteError(f"{self.login.host} cannot calculate hashes, because it has no sha256sum command. {text}")
 
     def hash_files(self, paths: list[str], stopped: Event | None = None) -> Iterator[tuple[str, str | None]]:
-        """
-        Lets the server calculate the SHA-256 hashes of files. Yields each path with its hash as soon as it is known.
-
-        The hash is None if the file does not exist anymore. If other files could not be hashed, a HashError is raised
-        after all the others are done.
-        """
         # Several commands run at once. They pass on their results through the queue, and at last None or an error.
         results: SimpleQueue[tuple[str, str | None] | Exception | None] = SimpleQueue()
         closing = Event()
@@ -651,20 +590,11 @@ class RemoteDrive:
             executor.shutdown(wait=True, cancel_futures=True)
 
         if failed:
-            path, text = failed[0]
-            more = f" and {len(failed) - 1:,} more files" if len(failed) > 1 else ""
-            raise HashError(f"The server could not hash {path}{more}. {text}".rstrip())
-
-    def hash_file(self, path: str) -> str:
-        for _, digest in self.hash_files([path]):
-            if digest is not None:
-                return digest
-        raise FileNotFoundError(errno.ENOENT, "No such file on the server", path)
+            raise create_hash_error(failed)
 
     # Deleting folders
 
     def remove_folder(self, path: str) -> None:
-        """Deletes a folder with everything in it. Symbolic links are deleted, but not what they point to."""
         # Much faster than SFTP, which needs a request for every file. It is only used if the path does not have to be
         # quoted: a restricted shell that handles quotes differently would delete something else.
         if shlex.quote(path) == path:
@@ -725,6 +655,20 @@ def _read_lines(channel: paramiko.Channel, errors: bytearray, stopped: Event | N
 def _to_entry(path: str, attributes: paramiko.SFTPAttributes) -> RemoteEntry:
     return RemoteEntry(path, attributes.st_mode or 0, attributes.st_size or 0, attributes.st_mtime or 0)
 
+def open_drive(login: RemoteLogin, password: str | None = None, trusted_fingerprint: str | None = None) -> RemoteDrive:
+    """
+    Connects to a server. The password is read from the keyring if it is not given but needed.
+
+    Raises an UnknownHostKeyError if the user has to confirm an SSH server first, by passing its fingerprint.
+    """
+    if password is None and login.uses_password:
+        password = load_password(login)
+    if login.protocol == "webdav":
+        if password is None:
+            raise RemoteError(f"{login.host} needs an app password.")
+        return WebDavDrive(login, password)
+    return SshDrive(login, password, trusted_fingerprint)
+
 class RemoteDrives:
     """Keeps the connections for work on many files, so that each server is only connected to once."""
 
@@ -742,7 +686,7 @@ class RemoteDrives:
         """Returns the connection to a server. Connects again if it was lost."""
         drive = self._drives.get(login)
         if drive is None or not drive.is_connected:
-            drive = self._drives[login] = RemoteDrive(login)
+            drive = self._drives[login] = open_drive(login)
         return drive
 
 def forget_unused_password(source: Source, sources: list[Source]) -> None:
@@ -763,7 +707,7 @@ def check_remote_folder(login: RemoteLogin, path: str, password: str | None, tru
     path = path.strip().removeprefix("~/")
     if path in ("", "~"):
         path = "."
-    with RemoteDrive(login, password, trusted_fingerprint) as drive:
+    with open_drive(login, password, trusted_fingerprint) as drive:
         try:
             folder = drive.resolve(path)
             is_folder = drive.get_entry(folder).is_folder
@@ -771,7 +715,7 @@ def check_remote_folder(login: RemoteLogin, path: str, password: str | None, tru
             raise RemoteError(f"The folder {path} does not exist on {login.host}.") from error
         if not is_folder or not PurePosixPath(folder).is_absolute():
             raise RemoteError(f"{path} is not a folder on {login.host}.")
-        drive.check_commands(folder)
+        drive.check_hashing(folder)
     if password is not None:
         save_password(login, password)
     return folder

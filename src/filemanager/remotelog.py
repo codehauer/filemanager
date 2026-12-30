@@ -18,7 +18,7 @@ MAX_TEXT_LENGTH = 1000
 
 @dataclass
 class RemoteLogEntry:
-    """One command or SFTP request. Passwords are never part of it."""
+    """One command, or one SFTP or WebDAV request. Passwords are never part of it."""
     id: int
     started: float
     """Seconds since 1970."""

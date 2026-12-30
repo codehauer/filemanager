@@ -14,6 +14,9 @@ export interface Source {
   size_bytes: number;
 }
 
+/** How a server is accessed. WebDAV is only used for Nextcloud. */
+export type RemoteProtocol = 'ssh' | 'webdav';
+
 export interface Features {
   is_ocr_installed: boolean;
 }

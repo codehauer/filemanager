@@ -10,7 +10,7 @@ import {errorMessage} from './components';
 
 const ICONS: Record<RemoteLogEntry['status'], string> = {running: '⟳', done: '✔', failed: '✖', stopped: '■'};
 
-/** Shows the commands and SFTP requests on servers, for finding problems. */
+/** Shows the commands and requests on servers, for finding problems. */
 export function RemoteConsole({onClose}: {onClose: () => void}) {
   const {data: entries, error} = useQuery(remoteLogQuery);
   const list = useRef<HTMLDivElement>(null);
@@ -24,13 +24,13 @@ export function RemoteConsole({onClose}: {onClose: () => void}) {
   }, [entries]);
 
   return (
-    <section className="console" aria-label="SSH console">
+    <section className="console" aria-label="Server console">
       <div className="panel-bar">
         <div className="grow">
-          <Text weight="semibold">SSH console</Text>
+          <Text weight="semibold">Server console</Text>
         </div>
         <IconButton
-          label="Hide SSH console"
+          label="Hide server console"
           tooltip="Hide"
           size="sm"
           variant="ghost"

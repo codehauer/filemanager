@@ -1,6 +1,6 @@
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Literal, Optional
 
 @dataclass
 class File:
@@ -27,14 +27,18 @@ class SearchResult:
 class StoppedError(Exception):
     """Work was stopped before it was done, because the app is being quit."""
 
+RemoteProtocol = Literal["ssh", "webdav"]
+"""How a server is accessed. WebDAV is only supported for Nextcloud, like a Hetzner Storage Share."""
+
 @dataclass(frozen=True)
 class RemoteLogin:
-    """How to log in to a server over SSH."""
+    """How to log in to a server."""
     host: str
     port: int
     username: str
     uses_password: bool = field(default=False, compare=False)
     """Whether the password in the keyring of the system is used instead of an SSH key."""
+    protocol: RemoteProtocol = "ssh"
 
     def __str__(self) -> str:
         return f"{self.username}@{self.host}"

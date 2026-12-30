@@ -1,7 +1,7 @@
 from dataclasses import replace
 from pathlib import Path
 from sqlite3 import Connection
-from filemanager.entities import DEFAULT_NTFY_SERVER, File, NtfySettings, RemoteLogin, SearchResult, Source
+from filemanager.entities import DEFAULT_NTFY_SERVER, File, NtfySettings, RemoteLogin, RemoteProtocol, SearchResult, Source
 from filemanager.search import create_snippet, parse_search, to_fts_query
 
 def get_default_database_path() -> str:
@@ -25,7 +25,8 @@ statements = [
         host TEXT,
         port INTEGER,
         username TEXT,
-        uses_password INTEGER NOT NULL DEFAULT 0
+        uses_password INTEGER NOT NULL DEFAULT 0,
+        protocol TEXT NOT NULL DEFAULT 'ssh'
     )
     """,
     """
@@ -90,6 +91,7 @@ def create_tables(connection: Connection) -> None:
     add_missing_column(connection, "sources", "port", "INTEGER")
     add_missing_column(connection, "sources", "username", "TEXT")
     add_missing_column(connection, "sources", "uses_password", "INTEGER NOT NULL DEFAULT 0")
+    add_missing_column(connection, "sources", "protocol", "TEXT NOT NULL DEFAULT 'ssh'")
     create_search_index(connection)
 
 def create_search_index(connection: Connection) -> None:
@@ -168,11 +170,13 @@ def get_files_in_folder(connection: Connection, folder: str, remote: RemoteLogin
     """
     # "0" is the character after "/", so this range holds exactly the paths that start with "folder/".
     # Unlike LIKE it can use the index, for which the source ids have to be listed as well.
-    login = (None, None, None) if remote is None else (remote.host, remote.port, remote.username)
+    # The protocol of sources on this computer has no meaning, but is always the default.
+    login = (None, None, None, "ssh") if remote is None else (remote.host, remote.port, remote.username, remote.protocol)
     return connection.execute(
         """
         SELECT source_id, path FROM files
-        WHERE source_id IN (SELECT id FROM sources WHERE host IS ? AND port IS ? AND username IS ?) AND path >= ? AND path < ?
+        WHERE source_id IN (SELECT id FROM sources WHERE host IS ? AND port IS ? AND username IS ? AND protocol = ?)
+          AND path >= ? AND path < ?
         """,
         (*login, f"{folder}/", f"{folder}0"),
     ).fetchall()
@@ -217,9 +221,11 @@ def delete_files_by_path(connection: Connection, source_id: int, paths: list[str
 def add_source(connection: Connection, source: Source) -> Source:
     cursor = connection.cursor()
     remote = source.remote
-    login = (None, None, None, False) if remote is None else (remote.host, remote.port, remote.username, remote.uses_password)
+    login = (None, None, None, False, "ssh") if remote is None else (
+        remote.host, remote.port, remote.username, remote.uses_password, remote.protocol,
+    )
     cursor.execute(
-        "INSERT INTO sources (name, path, ocr_enabled, host, port, username, uses_password) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO sources (name, path, ocr_enabled, host, port, username, uses_password, protocol) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (source.name, source.path, source.ocr_enabled, *login),
     )
     connection.commit()
@@ -250,13 +256,13 @@ def delete_source(connection: Connection, source: Source) -> None:
 
 def get_sources(connection: Connection) -> list[Source]:
     cursor = connection.cursor()
-    cursor.execute("SELECT id, name, path, ocr_enabled, host, port, username, uses_password FROM sources")
-    rows: list[tuple[int, str, str, int, str | None, int | None, str | None, int]] = cursor.fetchall()
+    cursor.execute("SELECT id, name, path, ocr_enabled, host, port, username, uses_password, protocol FROM sources")
+    rows: list[tuple[int, str, str, int, str | None, int | None, str | None, int, RemoteProtocol]] = cursor.fetchall()
     sources: list[Source] = []
-    for id, name, path, ocr_enabled, host, port, username, uses_password in rows:
+    for id, name, path, ocr_enabled, host, port, username, uses_password, protocol in rows:
         remote = None
         if host is not None and port is not None and username is not None:
-            remote = RemoteLogin(host, port, username, bool(uses_password))
+            remote = RemoteLogin(host, port, username, bool(uses_password), protocol)
         sources.append(Source(id=id, name=name, path=path, ocr_enabled=bool(ocr_enabled), remote=remote))
     return sources
 

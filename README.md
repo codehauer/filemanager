@@ -8,7 +8,7 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 
 - **Two interfaces**: a terminal app for the keyboard and a web app for the mouse, with the same features and the same index.
 - **Sources**: register any folder under a name. Type the path or pick it in a folder browser.
-- **Remote drives**: add a folder on a [Hetzner Storage Box](https://www.hetzner.com/storage/storage-box/) or another SSH server as a source. The server hashes the files itself, so they are not downloaded.
+- **Remote drives**: add a folder on a [Hetzner Storage Box](https://www.hetzner.com/storage/storage-box/) or another SSH server, or on a [Hetzner Storage Share](https://www.hetzner.com/storage/storage-share/) or another Nextcloud as a source. The server hashes the files itself, so they are not downloaded.
 - **Background indexing**: files are hashed in a background thread with a live progress bar, so the UI keeps responding. Several sources can be indexed at once.
 - **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file. Optional, and can be turned off per source.
 - **PDF text**: text in PDF files is extracted with [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) while indexing and stored with the file.
@@ -92,7 +92,7 @@ These steps are for the terminal app. In the web app, all actions are buttons: c
 
 ### Remote drives
 
-A source can also be a folder on another computer that is reachable over SSH. The server needs SFTP and the `sha256sum` command.
+A source can also be a folder on another computer that is reachable over SSH, or in a Nextcloud. An SSH server needs SFTP and the `sha256sum` command.
 
 For a Hetzner Storage Box:
 
@@ -101,11 +101,18 @@ For a Hetzner Storage Box:
 3. Add a source and choose the remote drive. The server is `u12345.your-storagebox.de`, the port `23` and the user name `u12345`. Leave the folder empty to use everything on it.
 4. The first time, compare the fingerprint that is shown with the one that Hetzner gives for your Storage Box, and confirm it.
 
+For a Hetzner Storage Share, or another Nextcloud:
+
+1. In Nextcloud, open the security settings of your account and create an app password.
+2. Add a source and choose Nextcloud. The server is `nx12345.your-storageshare.de`, the port `443`, and the user name is the one that you log in to Nextcloud with. Leave the folder empty to use all of your files.
+
+The server needs a valid HTTPS certificate, and Nextcloud has to be at the top level of the address, not in a subfolder.
+
 SSH keys are taken from the SSH agent, `~/.ssh` and `~/.ssh/config`. Keys with a passphrase have to be in the agent. Passwords are stored in the keyring of your system, never in the database.
 
 Everything works like for local sources, including comparing a local source with a remote one, except for converting DVDs.
 
-To see what the app does on the server, open the SSH console: press `F12` in the terminal app (or `l` on the main screen), or choose *Show SSH console* at the bottom left in the web app. It lists running and recent commands and SFTP requests with their duration and errors. It is hidden by default, only kept in memory, and never contains passwords.
+To see what the app does on the server, open the server console: press `F12` in the terminal app (or `l` on the main screen), or choose *Show server console* at the bottom left in the web app. It lists running and recent commands, SFTP and WebDAV requests with their duration and errors. It is hidden by default, only kept in memory, and never contains passwords.
 
 ### Phone notifications
 
@@ -136,7 +143,7 @@ These are for the terminal app.
 | `r` | Reset the index of the selected source |
 | `x` / `Del` | Delete the selected source from the index |
 | `,` | Settings |
-| `l` / `F12` | Show or hide the SSH console. `F12` works on all screens |
+| `l` / `F12` | Show or hide the server console. `F12` works on all screens |
 | `q` | Quit |
 
 **Duplicates**
@@ -197,7 +204,8 @@ These are for the terminal app.
 - Text is also extracted from PDFs, regardless of the OCR setting. Only on remote drives, one setting applies to both. Scanned PDFs without a text layer are stored without text.
 - The search uses SQLite's [FTS5](https://www.sqlite.org/fts5.html). A file has to contain all searched words. Words also match longer words that start with them (`rech` finds `Rechnung`), but not ones that only contain them. Case and accents are ignored, and `"quoted phrases"` have to match exactly. The best 100 matches are shown.
 - Files of any size are indexed. Text is only read from PDFs and images up to **100 MiB**.
-- Files on remote drives are listed with a single `ls` command, or over SFTP if the server does not support its options, and hashed by the server with `sha256sum`. Only names, sizes and hashes are transferred. If reading text is turned on for the source, which it is not by default, PDFs and images are downloaded one at a time to a temporary file, which is deleted right away. Symbolic links are left out.
+- Files on SSH servers are listed with a single `ls` command, or over SFTP if the server does not support its options, and hashed by the server with `sha256sum`. Only names, sizes and hashes are transferred. If reading text is turned on for the source, which it is not by default, PDFs and images are downloaded one at a time to a temporary file, which is deleted right away. Symbolic links are left out.
+- Files in a Nextcloud are listed over WebDAV with a single request, or with one for each folder if the server does not manage that, for example because it takes too long. Every file is hashed by the server with a request of its own. Nextcloud stores this hash as the checksum of the file, in place of the one it had. Files that the server cannot hash, because it takes too long or because they were shared with you without the permission to change them, are downloaded and hashed on this computer without being saved.
 - If the connection to a server is lost while indexing, files that are done stay in the index. Files that the server cannot hash are reported at the end.
 - The statistics tell file types apart by extension only. Unknown extensions and files without one are listed as *Other*.
 - Trash folders of drives, like `.Trash-1000`, are left out when indexing and when searching for DVDs. Files from them that are already in the index are removed the next time the source is indexed.
@@ -205,6 +213,8 @@ These are for the terminal app.
 - If the source folder itself is missing, for example because a drive is not connected, indexing fails and the index is kept.
 - The duplicates view (`d`) searches **within one source**, comparing (`c`) searches **across two sources**. Comparing lists only files that exist in both, with all of their copies. Sources whose folders overlap cannot be compared, because they share the same files on disk. For the same reason, two remote sources on one server can only be compared if they use the same login, and a Storage Box cannot be compared with its sub-accounts.
 - If you have also mounted a remote drive as a folder, a file in it could be the same one as on the remote source. Files on mounted network drives therefore do not count as copies of remote files when deleting.
+- A Nextcloud can include other drives, like a Storage Box, and shares from other servers. Files in them do not count as copies of files outside of this Nextcloud when deleting, because they could be the same ones. The same applies to local files in a folder that the Nextcloud app synchronizes.
+- Files that are deleted from a Nextcloud usually go to its trash bin, where they can be restored but still take up space.
 - Before a duplicate is deleted, it is compared with the other copies on disk. If one of them is on a remote drive, both are hashed again instead. If no identical copy is left, for example because the index is outdated, the file is kept. This also applies to bulk deletion, except for groups in which you selected all copies and agreed to delete them.
 - Resetting a source removes all of its files from the index, but keeps the source and its settings. Indexing it again then picks up changed files and extracts all text from scratch.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
@@ -212,7 +222,7 @@ These are for the terminal app.
   - by name: `.git`, `.venv`, `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`, `.next`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.turbo`
   - only if they belong to a project: `venv` and `env` with a `pyvenv.cfg`, `target` next to a `Cargo.toml` or `pom.xml`, `.gradle` next to a Gradle build file, `packages` (Visual Studio / C#) if every folder in it is a NuGet package with its `.nupkg` file
 - Other hidden folders are not searched for development folders, because installed programs like `~/.nvm` keep their own there. Symbolic links and the environment filemanager itself runs in are left out too.
-- On remote drives, development folders are deleted with `rm` on the server. Folders whose path has spaces or special characters are deleted file by file over SFTP, because restricted shells could misunderstand such a path.
+- On SSH servers, development folders are deleted with `rm` on the server. Folders whose path has spaces or special characters are deleted file by file over SFTP, because restricted shells could misunderstand such a path.
 - Deleting development folders removes them from disk **and** their files from the index of all sources. This cannot be undone. Most of them can be created again by their tools, but deleting `.git` loses the history of the repository, including commits that were never pushed.
 - DVDs are converted one at a time with HandBrake, to H.264 video at quality 20. All audio tracks, subtitles and chapters are kept. AC3, AAC and MP3 audio is copied, other formats are converted to AAC. Not all players show the subtitles, since they are stored as pictures.
 - Only the longest title of a DVD is converted, unless you switch it to all titles. The others, like extras, are lost when the folder is deleted. Titles shorter than 10 seconds are always ignored.
