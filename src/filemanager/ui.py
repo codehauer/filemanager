@@ -14,7 +14,7 @@ from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList, ProgressBar, SelectionList, Static, Tree
@@ -34,6 +34,7 @@ from filemanager.formatting import format_duration, format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
 from filemanager.remote import DEFAULT_PORT, RemoteDrives, UnknownHostKeyError, check_remote_folder, forget_unused_password
+from filemanager.remotelog import RemoteLogEntry, remote_log
 from filemanager.tasks import delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_file, sources_overlap, summarize_indexing
 from filemanager.web import add_server_arguments, run_server
 
@@ -1067,6 +1068,7 @@ class DevFoldersScreen(ModalScreen[None]):
 
     def __init__(self, database_path: str, source: Source) -> None:
         super().__init__()
+        self._stopped = Event()
         self._database_path = database_path
         self._source = source
         self._folders: list[DevFolder] = []
@@ -1086,6 +1088,9 @@ class DevFoldersScreen(ModalScreen[None]):
             yield SelectionList[int](id="folders")
             yield Static(id="folders-message", markup=False)
         yield Footer()
+
+    def on_unmount(self) -> None:
+        self._stopped.set()
 
     def on_mount(self) -> None:
         self.sub_title = f"Development folders in {self._source.name}"
@@ -1110,10 +1115,12 @@ class DevFoldersScreen(ModalScreen[None]):
         folders: list[DevFolder] = []
         error: OSError | None = None
         try:
-            for folder in find_dev_folders(self._source):
+            for folder in find_dev_folders(self._source, self._stopped):
                 if worker.is_cancelled:
                     return
                 folders.append(folder)
+        except StoppedError:
+            return
         except OSError as caught:
             error = caught
         if not worker.is_cancelled:
@@ -1659,6 +1666,63 @@ class SourceStats:
     size_bytes: int = 0
 
 
+class RemoteConsole(VerticalScroll):
+    """Shows the commands and SFTP requests on servers. It is added below whichever screen is open."""
+
+    DEFAULT_CSS = """
+    RemoteConsole {
+        dock: bottom;
+        height: 14;
+        padding: 0 1;
+        border: round $secondary;
+        border-title-color: $secondary;
+        border-title-style: bold;
+        border-subtitle-color: $text-muted;
+        background: $surface;
+    }
+
+    RemoteConsole > Static {
+        height: auto;
+    }
+    """
+
+    ICONS = {"running": ("⟳", "yellow"), "done": ("✔", "green"), "failed": ("✖", "red"), "stopped": ("■", "dim")}
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="remote-log")
+
+    def on_mount(self) -> None:
+        self.border_title = "❯ SSH console"
+        self.border_subtitle = "F12 hide"
+        self._shown: list[RemoteLogEntry] | None = None
+        self._refresh_entries()
+        self.set_interval(0.3, self._refresh_entries)
+
+    def _refresh_entries(self) -> None:
+        entries = remote_log.get_entries()
+        if entries == self._shown:
+            return
+        # Only follows new entries if the user has not scrolled up to read older ones.
+        follow = self._shown is None or self.scroll_y >= self.max_scroll_y - 1
+        self._shown = entries
+        text = Text("\n").join(self._line(entry) for entry in entries)
+        self.query_one("#remote-log", Static).update(
+            text if entries else Text("Nothing was run on a server since the app was started.", style="dim")
+        )
+        if follow:
+            self.call_after_refresh(self.scroll_end, animate=False)
+
+    def _line(self, entry: RemoteLogEntry) -> Text:
+        icon, style = self.ICONS[entry.status]
+        line = Text.assemble(
+            (time.strftime("%H:%M:%S", time.localtime(entry.started)), "dim"), " ", (icon, style),
+            (f" {entry.seconds:6.2f}s ", "dim"), (entry.server, "cyan"), " ", entry.command,
+        )
+        if entry.detail:
+            line.append(f"  → {entry.detail}", "red" if entry.status == "failed" else "dim")
+        return line
+
+
 class FileManagerApp(App[None]):
     TITLE = "filemanager"
     SUB_TITLE = "Sources"
@@ -1743,6 +1807,9 @@ class FileManagerApp(App[None]):
         Binding("r", "reset_source", "Reset index"),
         Binding("x,delete", "delete_source", "Delete source"),
         Binding("comma", "settings", "Settings"),
+        Binding("l", "toggle_console", "SSH console"),
+        # With priority it also works on the other screens, which do not pass on their keys to the app.
+        Binding("f12", "toggle_console", "SSH console", show=False, priority=True),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -1758,6 +1825,7 @@ class FileManagerApp(App[None]):
         self._converter: DvdConverter | None = None
         self._converter_timer: Timer | None = None
         self._stopped = Event()
+        self._is_console_shown = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -1768,7 +1836,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates · c compare · t statistics · s search · f dev folders · v DVDs · o OCR · r reset · x delete · , settings"
+            panel.border_subtitle = "a add · i index · d duplicates · c compare · t statistics · s search · f dev folders · v DVDs · o OCR · r reset · x delete · , settings · l SSH console"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(
@@ -1801,12 +1869,30 @@ class FileManagerApp(App[None]):
         table.add_column(Text("Files"), key="files")
         table.add_column(Text("Size"), key="size")
         self.refresh_sources()
+        self.set_interval(0.2, self._update_console)
 
     def on_unmount(self) -> None:
         self._stopped.set()
         if self._converter is not None:
             self._converter.stop()
         self._connection.close()
+
+    # The console with the commands on servers
+
+    def action_toggle_console(self) -> None:
+        self._is_console_shown = not self._is_console_shown
+        self._update_console()
+
+    def _update_console(self) -> None:
+        """Shows or hides the console on all screens, including ones that were opened since. Dialogs are left alone."""
+        for screen in self.screen_stack:
+            if not screen.is_mounted or screen.query("#dialog"):
+                continue
+            consoles = screen.query(RemoteConsole)
+            if self._is_console_shown and not consoles:
+                screen.mount(RemoteConsole())
+            elif not self._is_console_shown and consoles:
+                consoles.remove()
 
     # Loading and displaying sources
 

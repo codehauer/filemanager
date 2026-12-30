@@ -6,6 +6,7 @@ import posixpath
 import shutil
 from sqlite3 import Connection
 import sys
+from threading import Event
 
 from filemanager.crawler import remove_missing_files
 from filemanager.entities import DevFolder, Source
@@ -98,17 +99,19 @@ def measure_folder(path: Path) -> tuple[int, int]:
             file_count += 1
     return file_count, size_bytes
 
-def find_dev_folders(source: Source) -> Iterator[DevFolder]:
+def find_dev_folders(source: Source, stopped: Event | None = None) -> Iterator[DevFolder]:
     """
     Finds the development folders of a source, whether they are indexed or not.
 
     Folders inside of a development folder are not listed separately. Symbolic links are not followed or listed.
     Other hidden folders are not searched, because installed programs keep their own node_modules
     and the like there, for example ~/.nvm or ~/.vscode.
+
+    A search on a server finds everything at once at the end. It raises a StoppedError soon after stopped is set.
     """
     if source.remote is not None:
         with RemoteDrive(source.remote) as drive:
-            yield from _find_remote_dev_folders(drive, source)
+            yield from _find_remote_dev_folders(drive, source, stopped)
         return
 
     source_path = Path(source.path)
@@ -132,45 +135,40 @@ def find_dev_folders(source: Source) -> Iterator[DevFolder]:
         # os.walk only continues with the folders that are left in this list.
         names[:] = searched
 
-def _find_remote_dev_folders(drive: RemoteDrive, source: Source) -> Iterator[DevFolder]:
+def _find_remote_dev_folders(drive: RemoteDrive, source: Source, stopped: Event | None) -> Iterator[DevFolder]:
     def read(path: str) -> FolderContent:
         return to_folder_content(drive.list_folder(path))
 
-    found: list[RemoteEntry] = []
+    found: list[DevFolder] = []
+    # The content of development folders is listed as well, to measure them. Maps each folder in them to where it belongs.
+    inside: dict[str, DevFolder] = {}
 
-    def choose_folders(_: str, entries: list[RemoteEntry]) -> list[RemoteEntry]:
+    def choose_folders(path: str, entries: list[RemoteEntry]) -> list[RemoteEntry]:
+        dev_folder = inside.pop(path, None)
+        folders = [entry for entry in entries if entry.is_folder]
+        if dev_folder is not None:
+            inside.update((folder.path, dev_folder) for folder in folders)
+            dev_folder.file_count += len(entries) - len(folders)
+            dev_folder.size_bytes += sum(entry.size_bytes for entry in entries if not entry.is_folder)
+            return folders
+
         siblings = to_folder_content(entries).files
-        searched: list[RemoteEntry] = []
-        for entry in entries:
-            if not entry.is_folder:
+        chosen: list[RemoteEntry] = []
+        for folder in folders:
+            if is_dev_folder(folder.path, siblings, read):
+                inside[folder.path] = DevFolder(folder.path, folder.name, 0, 0)
+                found.append(inside[folder.path])
+            elif folder.name.startswith("."):
                 continue
-            if is_dev_folder(entry.path, siblings, read):
-                found.append(entry)
-            elif not entry.name.startswith("."):
-                searched.append(entry)
-        return searched
+            chosen.append(folder)
+        return chosen
 
     try:
-        for _ in drive.walk(source.path, choose_folders):
-            while found:
-                entry = found.pop()
-                yield DevFolder(entry.path, entry.name, *_measure_remote_folder(drive, entry.path))
+        for _ in drive.walk(source.path, choose_folders, stopped):
+            pass
     except FileNotFoundError as error:
         raise FileNotFoundError(f"The folder {source.location} does not exist.") from error
-
-def _measure_remote_folder(drive: RemoteDrive, path: str) -> tuple[int, int]:
-    """Like measure_folder, for a folder on a server."""
-    file_count = 0
-    size_bytes = 0
-    try:
-        for _, entries in drive.walk(path, lambda _, entries: [entry for entry in entries if entry.is_folder]):
-            for entry in entries:
-                if not entry.is_folder:
-                    file_count += 1
-                    size_bytes += entry.size_bytes
-    except (FileNotFoundError, PermissionError):
-        pass  # The folder itself cannot be read.
-    return file_count, size_bytes
+    yield from found
 
 def delete_dev_folder(connection: Connection, source: Source, folder: DevFolder, drives: RemoteDrives) -> None:
     """

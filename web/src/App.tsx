@@ -7,12 +7,13 @@ import {Layout, LayoutContent, LayoutFooter} from '@astryxdesign/core/Layout';
 import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
 import {Text} from '@astryxdesign/core/Text';
 import {VStack} from '@astryxdesign/core/VStack';
-import {Files, Folder, LayoutGrid, Plus, Settings} from 'lucide-react';
+import {Files, Folder, LayoutGrid, Plus, Settings, SquareTerminal} from 'lucide-react';
 import {useState} from 'react';
 
 import {ActivityPanel, Notices, useActivityEffects} from './ActivityPanel';
 import {activityQuery, sourcesQuery, type IndexProgress} from './api';
 import {AddSourceDialog, SettingsDialog} from './dialogs';
+import {RemoteConsole} from './RemoteConsole';
 
 export function App() {
   useActivityEffects();
@@ -20,12 +21,22 @@ export function App() {
   const {data: activity} = useQuery(activityQuery);
   const {pathname} = useLocation();
   const [openDialog, setOpenDialog] = useState<'add' | 'settings'>();
+  const [isConsoleOpen, setIsConsoleOpen] = useState(false);
   const isBusy = activity && (activity.indexing.length > 0 || activity.conversion);
 
   const navigation = (
     <SideNav
       header={<SideNavHeading heading="filemanager" headingHref="/" icon={<Icon icon={Files} color="accent" />} />}
-      footer={<SideNavItem label="Settings" icon={Settings} onClick={() => setOpenDialog('settings')} />}
+      footer={
+        <>
+          <SideNavItem
+            label={isConsoleOpen ? 'Hide SSH console' : 'Show SSH console'}
+            icon={SquareTerminal}
+            onClick={() => setIsConsoleOpen(!isConsoleOpen)}
+          />
+          <SideNavItem label="Settings" icon={Settings} onClick={() => setOpenDialog('settings')} />
+        </>
+      }
     >
       <SideNavSection title="Overview" isHeaderHidden>
         <SideNavItem label="All sources" icon={LayoutGrid} href="/" isSelected={pathname === '/'} />
@@ -75,9 +86,12 @@ export function App() {
           </LayoutContent>
         }
         footer={
-          isBusy ? (
+          isBusy || isConsoleOpen ? (
             <LayoutFooter hasDivider label="Background work">
-              <ActivityPanel activity={activity} />
+              <VStack gap={3}>
+                {isBusy && <ActivityPanel activity={activity} />}
+                {isConsoleOpen && <RemoteConsole onClose={() => setIsConsoleOpen(false)} />}
+              </VStack>
             </LayoutFooter>
           ) : undefined
         }

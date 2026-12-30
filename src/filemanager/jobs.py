@@ -193,10 +193,12 @@ class Jobs:
     def _search_dev_folders(self, job: DevFolderJob) -> None:
         folders: list[DevFolder] = []
         try:
-            for folder in find_dev_folders(job.source):
+            for folder in find_dev_folders(job.source, job.cancelled):
                 if job.cancelled.is_set():
                     return
                 folders.append(folder)
+        except StoppedError:
+            return
         except OSError as error:
             job.error = str(error)
             job.status = "failed"

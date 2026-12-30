@@ -25,6 +25,7 @@ from filemanager.jobs import ConflictError, Jobs, Message, split_path
 from filemanager.notifications import is_valid_server_url, is_valid_topic
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
 from filemanager.remote import DEFAULT_PORT as DEFAULT_SSH_PORT, UnknownHostKeyError, check_remote_folder, forget_unused_password
+from filemanager.remotelog import remote_log
 from filemanager.tasks import (
     delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_file as show_file_of_source, sources_overlap,
 )
@@ -96,6 +97,15 @@ class Activity(BaseModel):
     conversion: ConversionProgress | None
     messages: list[MessageData]
     notices: list[MessageData]
+
+class RemoteLogEntryData(BaseModel):
+    id: int
+    started: float
+    server: str
+    command: str
+    status: Literal["running", "done", "failed", "stopped"]
+    seconds: float
+    detail: str
 
 class ComparableSource(BaseModel):
     id: int
@@ -281,6 +291,17 @@ def read_activity(jobs: JobsDependency) -> Activity:
 @api.delete("/notices/{notice_id}", status_code=204)
 def dismiss_notice(notice_id: int, jobs: JobsDependency) -> None:
     jobs.notices.pop(notice_id, None)
+
+@api.get("/remote-log")
+def read_remote_log() -> list[RemoteLogEntryData]:
+    """Lists what is running on servers and what was run last, for the console of the pages."""
+    return [
+        RemoteLogEntryData(
+            id=entry.id, started=entry.started, server=entry.server, command=entry.command,
+            status=entry.status, seconds=entry.seconds, detail=entry.detail,
+        )
+        for entry in remote_log.get_entries()
+    ]
 
 # Optional features
 

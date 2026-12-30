@@ -105,6 +105,8 @@ SSH keys are taken from the SSH agent, `~/.ssh` and `~/.ssh/config`. Keys with a
 
 Everything works like for local sources, including comparing a local source with a remote one, except for converting DVDs.
 
+To see what the app does on the server, open the SSH console: press `F12` in the terminal app (or `l` on the main screen), or choose *Show SSH console* at the bottom left in the web app. It lists running and recent commands and SFTP requests with their duration and errors. It is hidden by default, only kept in memory, and never contains passwords.
+
 ### Phone notifications
 
 1. Install the [ntfy app](https://ntfy.sh) on your phone and subscribe to a topic.
@@ -134,6 +136,7 @@ These are for the terminal app.
 | `r` | Reset the index of the selected source |
 | `x` / `Del` | Delete the selected source from the index |
 | `,` | Settings |
+| `l` / `F12` | Show or hide the SSH console. `F12` works on all screens |
 | `q` | Quit |
 
 **Duplicates**
@@ -194,7 +197,7 @@ These are for the terminal app.
 - Text is also extracted from PDFs, regardless of the OCR setting. Only on remote drives, one setting applies to both. Scanned PDFs without a text layer are stored without text.
 - The search uses SQLite's [FTS5](https://www.sqlite.org/fts5.html). A file has to contain all searched words. Words also match longer words that start with them (`rech` finds `Rechnung`), but not ones that only contain them. Case and accents are ignored, and `"quoted phrases"` have to match exactly. The best 100 matches are shown.
 - Files of any size are indexed. Text is only read from PDFs and images up to **100 MiB**.
-- Files on remote drives are listed over SFTP and hashed by the server with `sha256sum`. Only names, sizes and hashes are transferred. If reading text is turned on for the source, which it is not by default, PDFs and images are downloaded one at a time to a temporary file, which is deleted right away. Symbolic links are left out.
+- Files on remote drives are listed with a single `ls` command, or over SFTP if the server does not support its options, and hashed by the server with `sha256sum`. Only names, sizes and hashes are transferred. If reading text is turned on for the source, which it is not by default, PDFs and images are downloaded one at a time to a temporary file, which is deleted right away. Symbolic links are left out.
 - If the connection to a server is lost while indexing, files that are done stay in the index. Files that the server cannot hash are reported at the end.
 - The statistics tell file types apart by extension only. Unknown extensions and files without one are listed as *Other*.
 - Trash folders of drives, like `.Trash-1000`, are left out when indexing and when searching for DVDs. Files from them that are already in the index are removed the next time the source is indexed.
@@ -209,7 +212,7 @@ These are for the terminal app.
   - by name: `.git`, `.venv`, `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`, `.next`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.turbo`
   - only if they belong to a project: `venv` and `env` with a `pyvenv.cfg`, `target` next to a `Cargo.toml` or `pom.xml`, `.gradle` next to a Gradle build file, `packages` (Visual Studio / C#) if every folder in it is a NuGet package with its `.nupkg` file
 - Other hidden folders are not searched for development folders, because installed programs like `~/.nvm` keep their own there. Symbolic links and the environment filemanager itself runs in are left out too.
-- On remote drives, counting the files in development folders takes longer, because every folder has to be listed. They are deleted with `rm` on the server. Folders whose path has spaces or special characters are deleted file by file over SFTP, because restricted shells could misunderstand such a path.
+- On remote drives, development folders are deleted with `rm` on the server. Folders whose path has spaces or special characters are deleted file by file over SFTP, because restricted shells could misunderstand such a path.
 - Deleting development folders removes them from disk **and** their files from the index of all sources. This cannot be undone. Most of them can be created again by their tools, but deleting `.git` loses the history of the repository, including commits that were never pushed.
 - DVDs are converted one at a time with HandBrake, to H.264 video at quality 20. All audio tracks, subtitles and chapters are kept. AC3, AAC and MP3 audio is copied, other formats are converted to AAC. Not all players show the subtitles, since they are stored as pictures.
 - Only the longest title of a DVD is converted, unless you switch it to all titles. The others, like extras, are lost when the folder is deleted. Titles shorter than 10 seconds are always ignored.
@@ -235,6 +238,7 @@ src/filemanager/
 ├── database.py       # SQLite schema and queries
 ├── crawler.py        # Walks a source, hashes its files and reads text from images and PDFs
 ├── remote.py         # Lists, hashes and deletes files on SSH servers
+├── remotelog.py      # Remembers what was run on servers, for the SSH console
 ├── devfolders.py     # Finds and deletes development folders like node_modules
 ├── dvd.py            # Finds DVD folders and converts them to mp4 with HandBrake
 ├── ocr.py            # Reads text from images with PaddleOCR
@@ -254,6 +258,7 @@ web/src/
 ├── router.tsx        # Addresses of the pages
 ├── App.tsx           # Navigation and frame around all pages
 ├── ActivityPanel.tsx # Progress and messages of background work
+├── RemoteConsole.tsx # The commands that were run on servers
 ├── dialogs.tsx       # Adding a source, choosing a folder, settings
 ├── sourceActions.tsx # Indexing, OCR, resetting and deleting a source
 ├── components.tsx    # Small parts that several pages share

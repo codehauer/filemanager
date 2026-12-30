@@ -215,6 +215,25 @@ export const activityQuery = queryOptions({
   refetchInterval: ({state}) => (state.data?.indexing.length || state.data?.conversion ? 500 : 3000),
 });
 
+export interface RemoteLogEntry {
+  id: number;
+  /** Seconds since 1970. */
+  started: number;
+  server: string;
+  command: string;
+  status: 'running' | 'done' | 'failed' | 'stopped';
+  seconds: number;
+  detail: string;
+}
+
+/** What is running on servers and what was run last. Only loaded while the console is open. */
+export const remoteLogQuery = queryOptions({
+  queryKey: ['remote-log'],
+  queryFn: () => request<RemoteLogEntry[]>('GET', '/remote-log'),
+  refetchInterval: 500,
+  gcTime: 0,
+});
+
 export function useIndexProgress(sourceId: number): IndexProgress | undefined {
   return useQuery(activityQuery).data?.indexing.find(progress => progress.source_id === sourceId);
 }

@@ -1,10 +1,10 @@
 """
 Access to drives on other computers over SSH, like a Hetzner Storage Box.
 
-Files are listed and deleted with SFTP and hashed by the server itself, so that they do not have to be downloaded.
+Files are listed and hashed by commands on the server, so that they do not have to be downloaded. Everything else uses SFTP.
 """
 
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Container, Generator, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,6 +25,7 @@ from keyring.errors import KeyringError, PasswordDeleteError
 import paramiko
 
 from filemanager.entities import RemoteLogin, Source, StoppedError
+from filemanager.remotelog import remote_log
 
 logger = logging.getLogger(__name__)
 # Paramiko reports lost connections with a traceback in the log, which would end up in the middle of the UI.
@@ -42,6 +43,9 @@ HASH_CHANNELS = 4
 # Every command takes a moment to start, so it hashes several files. Servers limit the length of commands.
 MAX_FILES_PER_COMMAND = 50
 MAX_COMMAND_LENGTH = 8000
+
+UNKNOWN_COMMAND = 127
+"""The exit code of shells for a command that does not exist."""
 
 CONNECT_TIMEOUT = 20
 SFTP_TIMEOUT = 60
@@ -232,12 +236,62 @@ def split_into_batches(paths: Iterable[str]) -> Iterator[list[str]]:
     if batch:
         yield batch
 
+# Listing
+
+# -b escapes special characters, so that every file is on one line. -n avoids names of users, which can have spaces.
+LIST_COMMAND = ["ls", "-lAbnR", "--time-style=+%s", "--"]
+
+_LIST_LINE = re.compile(rb"([-dlbcps])[-rwxsStT]{9}[.+@]? +\d+ +\d+ +\d+ +(?:\d+, +)?(\d+) +(-?\d+) (.+)")
+_FILE_TYPES = {
+    b"-": stat.S_IFREG, b"d": stat.S_IFDIR, b"l": stat.S_IFLNK, b"b": stat.S_IFBLK, b"c": stat.S_IFCHR,
+    b"p": stat.S_IFIFO, b"s": stat.S_IFSOCK,
+}
+_LIST_ESCAPE = re.compile(rb"\\([0-7]{3}|.)", re.DOTALL)
+_LIST_ESCAPES = {b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"v": b"\v"}
+
+def _unescape_name(name: bytes) -> str:
+    """Raises a UnicodeDecodeError if the name is not valid UTF-8."""
+    def replace(match: re.Match[bytes]) -> bytes:
+        code = match[1]
+        # Characters like spaces and backslashes are only preceded by a backslash.
+        return bytes([int(code, 8) & 255]) if len(code) == 3 else _LIST_ESCAPES.get(code, code)
+
+    return _LIST_ESCAPE.sub(replace, name).decode()
+
+def parse_folder_name(line: bytes) -> str | None:
+    """Reads the line above the content of each folder."""
+    if not line.startswith(b"/") or not line.endswith(b":"):
+        return None
+    try:
+        return _unescape_name(line[:-1])
+    except UnicodeDecodeError:
+        return None
+
+def parse_list_line(folder: str, line: bytes) -> RemoteEntry | None:
+    """Reads one file or folder from the output of LIST_COMMAND. Returns None if it is not understood."""
+    match = _LIST_LINE.fullmatch(line)
+    if match is None:
+        return None
+    kind, size, modified, name = match.groups()
+    if kind == b"l":
+        # Spaces in names are escaped, so this can only be the arrow in front of the target.
+        name = name.partition(b" -> ")[0]
+    try:
+        text = _unescape_name(name)
+    except UnicodeDecodeError:
+        return None
+    if "/" in text or text in ("", ".", ".."):
+        return None
+    return RemoteEntry(posixpath.join(folder, text), _FILE_TYPES[kind], int(size), int(modified))
+
 class RemoteDrive:
     """One connection to a server. Its methods can be used by several threads at once."""
 
     def __init__(self, login: RemoteLogin, password: str | None = None, trusted_fingerprint: str | None = None) -> None:
         self.login = login
-        self._client = _connect(login, password, trusted_fingerprint)
+        method = "password" if password is not None or login.uses_password else "SSH key"
+        with remote_log.record(str(login), f"connect to port {login.port} with {method}"):
+            self._client = _connect(login, password, trusted_fingerprint)
         self._sftp_lock = Lock()
         self._sftp_count = 0
         self._sftp_limit = SFTP_CHANNELS
@@ -302,13 +356,14 @@ class RemoteDrive:
                 return sftp
 
     @contextmanager
-    def _sftp(self, path: str) -> Generator[paramiko.SFTPClient]:
-        """Provides a channel, and turns all errors into OSErrors that mention the path."""
+    def _sftp(self, request: str, path: str) -> Generator[paramiko.SFTPClient]:
+        """Provides a channel for a request, and turns all errors into OSErrors that mention the path."""
         sftp = None
         is_usable = False
         try:
             sftp = self._take_sftp()
-            yield sftp
+            with remote_log.record(str(self.login), f"sftp {request} {shlex.quote(path)}"):
+                yield sftp
             is_usable = True
         except (OSError, EOFError, UnicodeError, paramiko.SSHException) as error:
             if isinstance(error, RemoteError):
@@ -335,12 +390,12 @@ class RemoteDrive:
 
     def resolve(self, path: str) -> str:
         """Returns the absolute path without symbolic links. Relative paths start in the home folder of the user."""
-        with self._sftp(path) as sftp:
+        with self._sftp("realpath", path) as sftp:
             return posixpath.normpath(sftp.normalize(path))
 
     def get_entry(self, path: str) -> RemoteEntry:
         """Raises a FileNotFoundError if there is nothing at this path. Symbolic links are not followed."""
-        with self._sftp(path) as sftp:
+        with self._sftp("lstat", path) as sftp:
             return _to_entry(path, sftp.lstat(path))
 
     def is_missing(self, path: str) -> bool:
@@ -353,21 +408,89 @@ class RemoteDrive:
             return False
 
     def list_folder(self, path: str) -> list[RemoteEntry]:
-        with self._sftp(path) as sftp:
+        with self._sftp("ls", path) as sftp:
             return [_to_entry(posixpath.join(path, item.filename), item) for item in sftp.listdir_attr(path)]
 
     def walk(
         self, folder: str, choose_folders: Callable[[str, list[RemoteEntry]], Iterable[RemoteEntry]], stopped: Event | None = None,
     ) -> Iterator[tuple[str, list[RemoteEntry]]]:
         """
-        Lists a folder and the ones below it, several at once and therefore in no particular order.
+        Lists a folder and the ones below it. Each folder comes after the one it is in, but otherwise in any order.
 
         choose_folders gets each folder with its content and returns the folders in it to continue with.
         Folders below the first one that cannot be read, or have just been deleted, are left out.
         """
+        # One command lists everything, while SFTP needs several requests for each folder. SFTP is still used for the
+        # folders that were not in the output, so nothing is missing if the command does not work, or only partly.
+        missing = {folder}
+        for path, entries in self._list_with_command(folder, missing, stopped):
+            missing.remove(path)
+            missing.update(entry.path for entry in choose_folders(path, entries))
+            yield path, entries
+        if missing:
+            yield from self._walk_with_sftp(folder, sorted(missing), choose_folders, stopped)
+
+    def _list_with_command(
+        self, folder: str, wanted: Container[str], stopped: Event | None,
+    ) -> Iterator[tuple[str, list[RemoteEntry]]]:
+        """Lists folders with a single command. Only yields the ones that are wanted at that time, with all of their content."""
+        with remote_log.record(str(self.login), shlex.join([*LIST_COMMAND, folder])) as log_entry:
+            try:
+                channel = self._start_command([*LIST_COMMAND, folder])
+            except RemoteError as error:
+                self._transport()  # Raises if the connection was lost.
+                log_entry.status, log_entry.detail = "failed", f"{error} Using SFTP instead."
+                return
+            errors = bytearray()
+            path: str | None = None
+            entries: list[RemoteEntry] = []
+            is_understood = True
+            count = 0
+
+            def finish_folder() -> list[tuple[str, list[RemoteEntry]]]:
+                if path is None or path not in wanted:
+                    return []
+                # Left to SFTP if there was something unexpected.
+                return [(path, entries)] if is_understood else []
+
+            try:
+                for line in _read_lines(channel, errors, stopped):
+                    if not line:
+                        # An empty line ends each folder.
+                        yield from finish_folder()
+                        path = None
+                    elif path is None:
+                        path, entries, is_understood = parse_folder_name(line), [], True
+                    elif not entries and re.fullmatch(rb"total \S+", line):
+                        continue
+                    elif path in wanted:
+                        entry = parse_list_line(path, line)
+                        if entry is None:
+                            is_understood = False
+                        else:
+                            entries.append(entry)
+                            count += 1
+                            log_entry.detail = f"{count:,} files and folders"
+                exit_code = channel.recv_exit_status()
+            finally:
+                channel.close()
+            self._transport()  # Otherwise a lost connection would look like the end of the command.
+            # 1 means that some folders could not be read. After anything else, the last folder may be incomplete.
+            if exit_code in (0, 1):
+                yield from finish_folder()
+            if exit_code != 0:
+                text = errors.decode(errors="replace").strip()
+                log_entry.detail = f"{count:,} files and folders, exit code {exit_code}: {text}"
+                log_entry.status = "failed"
+
+    def _walk_with_sftp(
+        self, root: str, folders: list[str], choose_folders: Callable[[str, list[RemoteEntry]], Iterable[RemoteEntry]],
+        stopped: Event | None,
+    ) -> Iterator[tuple[str, list[RemoteEntry]]]:
+        """Lists folders and the ones below them, several at once."""
         executor = ThreadPoolExecutor(SFTP_CHANNELS, thread_name_prefix="remote-list")
         try:
-            pending: dict[Future[list[RemoteEntry]], str] = {executor.submit(self.list_folder, folder): folder}
+            pending: dict[Future[list[RemoteEntry]], str] = {executor.submit(self.list_folder, path): path for path in folders}
             while pending:
                 done, _ = wait(pending, STOP_INTERVAL, FIRST_COMPLETED)
                 if stopped is not None and stopped.is_set():
@@ -377,7 +500,7 @@ class RemoteDrive:
                     try:
                         entries = future.result()
                     except (FileNotFoundError, PermissionError):
-                        if path == folder:
+                        if path == root:
                             raise
                         continue
                     for entry in choose_folders(path, entries):
@@ -387,11 +510,11 @@ class RemoteDrive:
             executor.shutdown(wait=True, cancel_futures=True)
 
     def download(self, path: str, target: Path) -> None:
-        with self._sftp(path) as sftp:
+        with self._sftp("get", path) as sftp:
             sftp.get(path, str(target))
 
     def remove_file(self, path: str) -> None:
-        with self._sftp(path) as sftp:
+        with self._sftp("rm", path) as sftp:
             sftp.remove(path)
 
     # Commands
@@ -414,24 +537,29 @@ class RemoteDrive:
                 f"turn on SSH support in the Hetzner Console and use port {DEFAULT_PORT}."
             ) from error
 
-    def _run(self, arguments: list[str]) -> tuple[int, str]:
+    def _run(self, arguments: list[str], expects_failure: bool = False) -> tuple[int, str]:
         """Runs a command that has little output. Returns its exit code and error output."""
-        channel = self._start_command(arguments)
-        try:
-            with channel.makefile("rb") as output, channel.makefile_stderr("rb") as errors:
-                output.read()
-                text = errors.read().decode(errors="replace").strip()
-            exit_code = channel.recv_exit_status()
-        finally:
-            channel.close()
-        self._transport()  # Otherwise a lost connection would look like the end of the command.
+        with remote_log.record(str(self.login), shlex.join(arguments)) as entry:
+            channel = self._start_command(arguments)
+            try:
+                with channel.makefile("rb") as output, channel.makefile_stderr("rb") as errors:
+                    output.read()
+                    text = errors.read().decode(errors="replace").strip()
+                exit_code = channel.recv_exit_status()
+            finally:
+                channel.close()
+            self._transport()  # Otherwise a lost connection would look like the end of the command.
+            if exit_code != 0:
+                entry.detail = f"exit code {exit_code}: {text}"
+                if not expects_failure or exit_code == UNKNOWN_COMMAND:
+                    entry.status = "failed"
         return exit_code, text
 
     def check_commands(self, folder: str) -> None:
         """Raises a RemoteError if the server cannot hash files."""
         # Fails for a folder, but in a different way than an unknown command.
-        exit_code, text = self._run(["sha256sum", "--", folder])
-        if exit_code == 127:
+        exit_code, text = self._run(["sha256sum", "--", folder], expects_failure=True)
+        if exit_code == UNKNOWN_COMMAND:
             raise RemoteError(f"{self.login.host} cannot calculate hashes, because it has no sha256sum command. {text}")
 
     def hash_files(self, paths: list[str], stopped: Event | None = None) -> Iterator[tuple[str, str | None]]:
@@ -449,27 +577,34 @@ class RemoteDrive:
         has_worked = Event()
 
         def hash_batch(batch: list[str]) -> None:
-            channel = self._start_command(["sha256sum", "--", *batch])
-            channels.add(channel)
+            arguments = ["sha256sum", "--", *batch]
             remaining = set(batch)
-            try:
+            with remote_log.record(str(self.login), shlex.join(arguments)) as entry:
+                channel = self._start_command(arguments)
+                channels.add(channel)
+                text = ""
+                try:
+                    if not closing.is_set():
+                        with channel.makefile("rb") as output, channel.makefile_stderr("rb") as errors:
+                            for line in output:
+                                parsed = parse_hash_line(line.decode(errors="replace").removesuffix("\n"))
+                                # Matched by path, so a hash can never be assigned to the wrong file.
+                                if parsed is not None and parsed[0] in remaining:
+                                    remaining.remove(parsed[0])
+                                    has_worked.set()
+                                    results.put(parsed)
+                                    entry.detail = f"{len(batch) - len(remaining)} of {len(batch)} files hashed"
+                            text = errors.read().decode(errors="replace").strip()
+                finally:
+                    channels.discard(channel)
+                    channel.close()
                 if closing.is_set():
+                    entry.status = "stopped"
                     return
-                with channel.makefile("rb") as output, channel.makefile_stderr("rb") as errors:
-                    for line in output:
-                        parsed = parse_hash_line(line.decode(errors="replace").removesuffix("\n"))
-                        # Matched by path, so a hash can never be assigned to the wrong file.
-                        if parsed is not None and parsed[0] in remaining:
-                            remaining.remove(parsed[0])
-                            has_worked.set()
-                            results.put(parsed)
-                    text = errors.read().decode(errors="replace").strip()
-            finally:
-                channels.discard(channel)
-                channel.close()
-            if closing.is_set():
-                return
-            self._transport()  # Otherwise files would be missing because the connection was lost.
+                self._transport()  # Otherwise files would be missing because the connection was lost.
+                if remaining:
+                    entry.status = "failed"
+                    entry.detail = f"{len(batch) - len(remaining)} of {len(batch)} files hashed. {text}"
             for path in sorted(remaining):
                 if self.is_missing(path):
                     results.put((path, None))
@@ -558,8 +693,34 @@ class RemoteDrive:
                     pass  # Raises the errors.
         # Every folder was found after the one it is in, so this deletes the inner ones first.
         for folder in reversed(folders):
-            with self._sftp(folder) as sftp:
+            with self._sftp("rmdir", folder) as sftp:
                 sftp.rmdir(folder)
+
+def _read_lines(channel: paramiko.Channel, errors: bytearray, stopped: Event | None) -> Iterator[bytes]:
+    """Reads the output of a command as it arrives. Its error output is added to errors."""
+    channel.settimeout(STOP_INTERVAL)  # pyright: ignore[reportUnknownMemberType]
+    rest = b""
+    is_open = True
+    while is_open:
+        if stopped is not None and stopped.is_set():
+            raise StoppedError
+        # The command would wait forever if nobody reads its errors.
+        while channel.recv_stderr_ready():
+            errors += channel.recv_stderr(65536)
+        try:
+            data = channel.recv(65536)
+        except TimeoutError:
+            continue
+        is_open = bool(data)
+        *lines, rest = (rest + data).split(b"\n")
+        yield from lines
+    if rest:
+        yield rest
+    try:
+        while data := channel.recv_stderr(65536):
+            errors += data
+    except TimeoutError:
+        pass
 
 def _to_entry(path: str, attributes: paramiko.SFTPAttributes) -> RemoteEntry:
     return RemoteEntry(path, attributes.st_mode or 0, attributes.st_size or 0, attributes.st_mtime or 0)
