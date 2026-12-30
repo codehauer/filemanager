@@ -134,7 +134,6 @@ function StatisticsView() {
         <StatCard label="File types" value={formatCount(data.types.length)} />
       </div>
       <Table data={data.types as TypeRow[]} columns={columns} idKey="name" hasHover />
-      <Text type="supporting">Files over {formatSize(data.max_file_size)} are not indexed.</Text>
     </>
   );
 }

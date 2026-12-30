@@ -15,9 +15,10 @@ from filemanager.crawler import index_files
 from filemanager.database import get_ntfy_settings, get_source_totals
 from filemanager.devfolders import delete_dev_folder, find_dev_folders
 from filemanager.dvd import DvdConverter, find_dvd_folders, read_dvd
-from filemanager.entities import DevFolder, Dvd, Source
+from filemanager.entities import DevFolder, Dvd, Source, StoppedError
 from filemanager.formatting import format_size, plural
 from filemanager.notifications import send_index_notification
+from filemanager.remote import RemoteDrives
 from filemanager.tasks import sources_overlap, summarize_indexing
 
 Severity = Literal["info", "error"]
@@ -82,6 +83,7 @@ class Jobs:
         self.notices: dict[int, Message] = {}
         """Messages that stay visible until they are dismissed."""
         self._database_path = database_path
+        self._stopped = Event()
         self._ids = count(1)
         self._unfinished: list[Thread] = []
         """Threads that change files on disk and have to end properly before the app quits."""
@@ -94,6 +96,7 @@ class Jobs:
 
     def shut_down(self) -> None:
         """Stops all work. Waits until no file is being changed anymore, so nothing is left half done."""
+        self._stopped.set()
         for job in [*self.dev_folders.values(), *self.dvds.values()]:
             job.cancelled.set()
         converter = self.converter
@@ -148,12 +151,14 @@ class Jobs:
 
         try:
             with closing(connect(self._database_path)) as connection:
-                result = index_files(connection, source, on_progress)
+                result = index_files(connection, source, on_progress, self._stopped)
                 seconds = time.monotonic() - started
                 file_count, size_bytes = get_source_totals(connection, source)
                 # Read only now, so that changes made while indexing apply.
                 settings = get_ntfy_settings(connection)
                 summary = summarize_indexing(connection, source, result, seconds) if settings.topic else None
+        except StoppedError:
+            return
         except Exception as error:
             self._indexing_finished(source.id)
             self.notify(f"Indexing {source.name} failed", str(error), "error")
@@ -218,13 +223,13 @@ class Jobs:
         deleted: list[DevFolder] = []
         errors: list[str] = []
         try:
-            with closing(connect(self._database_path)) as connection:
+            with closing(connect(self._database_path)) as connection, RemoteDrives() as drives:
                 for folder in folders:
                     if job.cancelled.is_set():
                         break
                     job.current_path = folder.path
                     try:
-                        delete_dev_folder(connection, folder)
+                        delete_dev_folder(connection, job.source, folder, drives)
                     except OSError as error:
                         errors.append(str(error))
                     else:

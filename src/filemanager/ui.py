@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from sqlite3 import Connection, Error as DatabaseError, connect
+from threading import Event
 from typing import cast
 
 from rich.cells import cell_len, set_cell_size
@@ -23,16 +24,17 @@ from textual.widgets.tree import TreeNode
 from textual.worker import Worker, get_current_worker  # pyright: ignore[reportUnknownVariableType]
 from textual_fspicker import SelectDirectory
 
-from filemanager.crawler import MAX_FILE_SIZE, index_files
+from filemanager.crawler import index_files
 from filemanager.database import add_source, create_tables, delete_source, get_default_database_path, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
 from filemanager.devfolders import GIT_FOLDER, delete_dev_folder, find_dev_folders
 from filemanager.dvd import DvdConverter, find_dvd_folders, is_handbrake_installed, read_dvd
-from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, IndexSummary, NtfySettings, SearchResult, Source
+from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, IndexSummary, NtfySettings, RemoteLogin, SearchResult, Source, StoppedError
 from filemanager.filetypes import OTHER
 from filemanager.formatting import format_duration, format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
-from filemanager.tasks import delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_in_file_manager, sources_overlap, summarize_indexing
+from filemanager.remote import DEFAULT_PORT, RemoteDrives, UnknownHostKeyError, check_remote_folder, forget_unused_password
+from filemanager.tasks import delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_file, sources_overlap, summarize_indexing
 from filemanager.web import add_server_arguments, run_server
 
 
@@ -111,6 +113,8 @@ class AddSourceScreen(ModalScreen[Source | None]):
     #dialog {
         width: 72;
         height: auto;
+        max-height: 100%;
+        overflow-y: auto;
         padding: 1 3;
         border: round $accent;
         border-title-color: $accent;
@@ -121,6 +125,27 @@ class AddSourceScreen(ModalScreen[Source | None]):
     #dialog-hint {
         color: $text-muted;
         margin-bottom: 1;
+    }
+
+    #remote-fields, #remote-fields Horizontal, #remote-fields Vertical {
+        height: auto;
+    }
+
+    #host-field {
+        width: 1fr;
+    }
+
+    #port-field {
+        width: 14;
+        margin-left: 1;
+    }
+
+    #username-field, #password-field {
+        width: 1fr;
+    }
+
+    #password-field {
+        margin-left: 1;
     }
 
     .field-label {
@@ -164,16 +189,38 @@ class AddSourceScreen(ModalScreen[Source | None]):
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._connecting = False
+
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog") as dialog:
             dialog.border_title = "✚ Add source"
             yield Label("A source is a folder whose files get indexed.", id="dialog-hint")
             yield Label("Name", classes="field-label")
             yield Input(placeholder="e.g. Local Downloads Folder", id="name")
+            yield Checkbox("On a remote drive (SSH), like a Hetzner Storage Box", value=False, id="is-remote")
+            with Vertical(id="remote-fields") as remote_fields:
+                remote_fields.display = False
+                with Horizontal():
+                    with Vertical(id="host-field"):
+                        yield Label("Server", classes="field-label")
+                        yield Input(placeholder="u12345.your-storagebox.de", id="host")
+                    with Vertical(id="port-field"):
+                        yield Label("Port", classes="field-label")
+                        yield Input(str(DEFAULT_PORT), type="integer", id="port")
+                with Horizontal():
+                    with Vertical(id="username-field"):
+                        yield Label("User name", classes="field-label")
+                        yield Input(placeholder="u12345", id="username")
+                    with Vertical(id="password-field"):
+                        yield Label("Password", classes="field-label")
+                        yield Input(placeholder="empty to use your SSH key", password=True, id="password")
             yield Label("Path", classes="field-label")
             with Horizontal(id="path-row"):
                 yield Input(placeholder="e.g. ~/Downloads", id="path")
                 yield Button("Browse…", id="browse")
+            yield Checkbox("Read text in PDFs and images (downloads them)", value=False, id="read-text")
             if is_ocr_installed():
                 yield Checkbox("Read text in images (OCR), makes indexing slower", value=True, id="ocr")
             else:
@@ -183,15 +230,32 @@ class AddSourceScreen(ModalScreen[Source | None]):
                 yield Button("Cancel", variant="default", id="cancel")
                 yield Button("Add source", variant="primary", id="add")
 
+    def on_mount(self) -> None:
+        self.query_one("#read-text", Checkbox).display = False
+
+    @on(Checkbox.Changed, "#is-remote")
+    def _is_remote_changed(self, event: Checkbox.Changed) -> None:
+        self.query_one("#remote-fields", Vertical).display = event.value
+        self.query_one("#read-text", Checkbox).display = event.value
+        self.query_one("#ocr", Checkbox).display = not event.value
+        self.query_one("#browse", Button).display = not event.value
+        self.query_one("#path", Input).placeholder = "empty for the home folder" if event.value else "e.g. ~/Downloads"
+        self.query_one("#error", Label).update("")
+
     @on(Button.Pressed, "#add")
     @on(Input.Submitted)
     def submit(self) -> None:
+        if self._connecting:
+            return
         name = self.query_one("#name", Input).value.strip()
         raw_path = self.query_one("#path", Input).value.strip()
         error = self.query_one("#error", Label)
 
         if not name:
             error.update("✖ Please enter a name.")
+            return
+        if self.query_one("#is-remote", Checkbox).value:
+            self._submit_remote(name, raw_path)
             return
         if not raw_path:
             error.update("✖ Please enter a path.")
@@ -205,9 +269,71 @@ class AddSourceScreen(ModalScreen[Source | None]):
         ocr_enabled = self.query_one("#ocr", Checkbox).value
         self.dismiss(Source(id=None, name=name, path=str(path), ocr_enabled=ocr_enabled))
 
+    # Remote drives
+
+    def _submit_remote(self, name: str, path: str, trusted_fingerprint: str | None = None) -> None:
+        host = self.query_one("#host", Input).value.strip()
+        username = self.query_one("#username", Input).value.strip()
+        port = self.query_one("#port", Input).value.strip()
+        password = self.query_one("#password", Input).value
+        error = self.query_one("#error", Label)
+        if not host or not username:
+            error.update("✖ Please enter the server and the user name.")
+            return
+        if not port.isdecimal() or not 1 <= int(port) <= 65535:
+            error.update("✖ Please enter a port between 1 and 65535.")
+            return
+
+        source = Source(
+            id=None, name=name, path=path, ocr_enabled=self.query_one("#read-text", Checkbox).value,
+            remote=RemoteLogin(host, int(port), username, uses_password=bool(password)),
+        )
+        self._set_connecting(True)
+        error.update(f"Connecting to {host}…")
+        self._connect(source, password or None, trusted_fingerprint)
+
+    def _set_connecting(self, connecting: bool) -> None:
+        self._connecting = connecting
+        self.query_one("#dialog", Vertical).disabled = connecting
+
+    @work(thread=True)
+    def _connect(self, source: Source, password: str | None, trusted_fingerprint: str | None) -> None:
+        """Runs in a background thread, since servers can take a while to answer."""
+        assert source.remote is not None
+        try:
+            source.path = check_remote_folder(source.remote, source.path, password, trusted_fingerprint)
+        except OSError as error:
+            self.app.call_from_thread(self._connecting_failed, source, error)  # pyright: ignore[reportUnknownMemberType]
+        else:
+            self.app.call_from_thread(self.dismiss, source)  # pyright: ignore[reportUnknownMemberType]
+
+    def _connecting_failed(self, source: Source, error: OSError) -> None:
+        self._set_connecting(False)
+        label = self.query_one("#error", Label)
+        if not isinstance(error, UnknownHostKeyError) or source.remote is None:
+            label.update(Text(f"✖ {error}"))
+            return
+        label.update("")
+
+        def on_answer(trusted: bool | None) -> None:
+            if trusted:
+                self._submit_remote(source.name, source.path, error.fingerprint)
+
+        dialog = ConfirmDeleteScreen(
+            title="Unknown server",
+            message="You connect to this server for the first time:",
+            subject=f"{source.remote.host}\n{error.fingerprint}",
+            warning="Compare the fingerprint with the one that your provider shows. If they differ, someone could be intercepting the connection.",
+            button="Trust this server",
+            icon="🔑",
+        )
+        self.app.push_screen(dialog, on_answer)  # pyright: ignore[reportUnknownMemberType]
+
     @on(Button.Pressed, "#cancel")
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        # The connection attempt ends by itself after a while. It could save the password after the dialog is closed.
+        if not self._connecting:
+            self.dismiss(None)
 
     @on(Button.Pressed, "#browse")
     def browse(self) -> None:
@@ -394,7 +520,8 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
     ]
 
     def __init__(
-        self, title: str, message: str, subject: str, warning: str, button: str = "Delete", danger: str = "", consent: str = ""
+        self, title: str, message: str, subject: str, warning: str, button: str = "Delete", danger: str = "", consent: str = "",
+        icon: str = "🗑",
     ) -> None:
         """With a consent text, a box with this text has to be checked before the dialog can be confirmed."""
         super().__init__()
@@ -405,10 +532,11 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
         self._button = button
         self._danger = danger
         self._consent = consent
+        self._icon = icon
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog") as dialog:
-            dialog.border_title = f"🗑 {self._title}"
+            dialog.border_title = f"{self._icon} {self._title}"
             yield Label(self._message)
             yield Label(self._subject, id="subject", markup=False)
             if self._danger:
@@ -487,7 +615,7 @@ class ChooseSourceScreen(ModalScreen[Source | None]):
             )
 
     def _choice_label(self, source: Source, reason: str | None) -> Text:
-        label = Text.assemble((source.name, "bold"), (f"  {source.path}", "dim"))
+        label = Text.assemble((source.name, "bold"), (f"  {source.location}", "dim"))
         if reason is not None:
             label.append(f"  ({reason})", "italic yellow")
         return label
@@ -853,7 +981,6 @@ class StatisticsScreen(Screen[None]):
 
         with Container(id="types-panel") as panel:
             panel.border_title = Text(f"▦ File types in {self._source.name}")
-            panel.border_subtitle = f"files over {format_size(MAX_FILE_SIZE)} are not indexed"
             yield DataTable[Text](id="types", cursor_type="row", zebra_stripes=True)
         yield Footer()
 
@@ -1084,7 +1211,7 @@ class DevFoldersScreen(ModalScreen[None]):
             title="Delete development folders",
             message=f"{plural(len(selected), 'folder')} will be deleted from disk and removed from the index:",
             subject=f"{', '.join(f'{count:,} × {name}' for name, count in counts.most_common())}\n"
-            f"{format_size(sum(folder.size_bytes for folder in selected))} in {self._source.path}",
+            f"{format_size(sum(folder.size_bytes for folder in selected))} in {self._source.location}",
             warning=warning,
         )
         self.app.push_screen(dialog, on_answer)  # pyright: ignore[reportUnknownMemberType]
@@ -1096,7 +1223,7 @@ class DevFoldersScreen(ModalScreen[None]):
         deleted: list[DevFolder] = []
         errors: list[str] = []
         try:
-            with closing(connect(self._database_path)) as connection:
+            with closing(connect(self._database_path)) as connection, RemoteDrives() as drives:
                 for number, folder in enumerate(folders, start=1):
                     if worker.is_cancelled:
                         return
@@ -1104,7 +1231,7 @@ class DevFoldersScreen(ModalScreen[None]):
                         self._show_message, f"Deleting folder {number:,} of {len(folders):,}…\n\n{folder.path}"
                     )
                     try:
-                        delete_dev_folder(connection, folder)
+                        delete_dev_folder(connection, self._source, folder, drives)
                     except OSError as error:
                         errors.append(str(error))
                     else:
@@ -1471,13 +1598,13 @@ class SearchScreen(Screen[None]):
     def _result_selected(self, event: OptionList.OptionSelected) -> None:
         file = self._results.get(event.option_id or "")
         if file is not None:
-            self._show_file(Path(file.path))
+            self._show_file(file)
 
     @work(thread=True)
-    def _show_file(self, path: Path) -> None:
+    def _show_file(self, file: File) -> None:
         """Runs in a background thread, because starting the file manager can take a moment."""
         try:
-            show_in_file_manager(path)
+            show_file(file, self._source)
         except OSError as error:
             self.app.call_from_thread(  # pyright: ignore[reportUnknownMemberType]
                 self.notify, str(error), title="Could not show file", severity="error", markup=False
@@ -1630,6 +1757,7 @@ class FileManagerApp(App[None]):
         self._stats: dict[int, SourceStats] = {}
         self._converter: DvdConverter | None = None
         self._converter_timer: Timer | None = None
+        self._stopped = Event()
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -1675,6 +1803,7 @@ class FileManagerApp(App[None]):
         self.refresh_sources()
 
     def on_unmount(self) -> None:
+        self._stopped.set()
         if self._converter is not None:
             self._converter.stop()
         self._connection.close()
@@ -1703,8 +1832,8 @@ class FileManagerApp(App[None]):
         for source in sources:
             table.add_row(
                 Text(source.name, style="bold"),
-                Text(source.path, style="dim"),
-                Text("on", style="green") if source.ocr_enabled and is_ocr_installed() else Text("off", style="dim"),
+                Text(source.location, style="dim"),
+                Text("on", style="green") if source.ocr_enabled and (source.remote is not None or is_ocr_installed()) else Text("off", style="dim"),
                 self._file_count_cell(source),
                 self._size_cell(source),
                 key=str(source.id),
@@ -1759,12 +1888,12 @@ class FileManagerApp(App[None]):
     # Turning OCR on or off for a source
 
     def action_toggle_ocr(self) -> None:
-        if not is_ocr_installed():
-            self.notify(OCR_MISSING_MESSAGE, title="OCR is not installed", severity="warning")
-            return
         source = self._selected_source()
         if source is None or source.id is None:
             self.notify("Add or select a source first.", severity="warning")
+            return
+        if source.remote is None and not is_ocr_installed():
+            self.notify(OCR_MISSING_MESSAGE, title="OCR is not installed", severity="warning")
             return
         if source.id in self._indexing:
             self.notify(f"{source.name} is still being indexed, try again when it is done.", severity="warning")
@@ -1778,9 +1907,10 @@ class FileManagerApp(App[None]):
             return
 
         self.refresh_sources()
+        files, setting = ("images", "OCR") if source.remote is None else ("PDFs and images", "Reading text")
         self.notify(
-            "Applies to newly indexed images. Files already in the index stay as they are.",
-            title=f"OCR {'enabled' if enabled else 'disabled'} for {source.name}",
+            f"Applies to newly indexed {files}. Files already in the index stay as they are.",
+            title=f"{setting} {'enabled' if enabled else 'disabled'} for {source.name}",
         )
 
     # Resetting the index of a source
@@ -1805,7 +1935,7 @@ class FileManagerApp(App[None]):
         dialog = ConfirmDeleteScreen(
             title="Reset index",
             message="All files of this source will be removed from the index:",
-            subject=f"{source.name} ({plural(file_count, 'indexed file')})\n{source.path}",
+            subject=f"{source.name} ({plural(file_count, 'indexed file')})\n{source.location}",
             warning="The source and the files on disk are kept. Indexing it again can take a while.",
             button="Reset",
         )
@@ -1839,7 +1969,7 @@ class FileManagerApp(App[None]):
         dialog = ConfirmDeleteScreen(
             title="Delete source",
             message="This source will be removed from the index:",
-            subject=f"{source.name} ({plural(self._source_stats(source).file_count, 'indexed file')})\n{source.path}",
+            subject=f"{source.name} ({plural(self._source_stats(source).file_count, 'indexed file')})\n{source.location}",
             warning="The files on disk are kept. To get the source back, add and index it again.",
         )
         self.push_screen(dialog, on_answer)
@@ -1853,6 +1983,7 @@ class FileManagerApp(App[None]):
 
         self.refresh_sources()
         self.notify("The files on disk were kept.", title=f"Deleted {source.name}")
+        forget_unused_password(source, self.load_sources())
 
     # Settings
 
@@ -1914,12 +2045,14 @@ class FileManagerApp(App[None]):
                     self.call_from_thread(self._indexing_progress, source, done, total)
 
             with closing(connect(self._database_path)) as connection:
-                result = index_files(connection, source, on_progress)
+                result = index_files(connection, source, on_progress, self._stopped)
                 seconds = time.monotonic() - started
                 # Read only now, so that changes made while indexing apply.
                 settings = get_ntfy_settings(connection)
                 if settings.topic:
                     summary = summarize_indexing(connection, source, result, seconds)
+        except StoppedError:
+            return
         except Exception as error:
             self.call_from_thread(self._indexing_finished, source, error)
         else:
@@ -1957,7 +2090,7 @@ class FileManagerApp(App[None]):
                 title=f"Indexed {source.name}",
             )
         else:
-            self.notify(str(error), title=f"Indexing {source.name} failed", severity="error")
+            self.notify(str(error), title=f"Indexing {source.name} failed", severity="error", markup=False)
 
     # Showing duplicates
 
@@ -2020,6 +2153,9 @@ class FileManagerApp(App[None]):
         source = self._selected_source()
         if source is None or source.id is None:
             self.notify("Add or select a source first.", severity="warning")
+            return
+        if source.remote is not None:
+            self.notify("DVDs can only be converted if they are on this computer.", severity="warning")
             return
         if not is_handbrake_installed():
             self.notify("Install HandBrakeCLI to convert DVDs.", title="HandBrake not found", severity="error")

@@ -15,18 +15,18 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import uvicorn
 
-from filemanager.crawler import MAX_FILE_SIZE
 from filemanager.database import (
     add_source, create_tables, delete_source, get_default_database_path, get_file, get_ntfy_settings,
     get_source_totals, get_sources, get_totals_by_source, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr,
 )
 from filemanager.dvd import is_handbrake_installed
-from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, NtfySettings, Source
+from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, NtfySettings, RemoteLogin, Source
 from filemanager.jobs import ConflictError, Jobs, Message, split_path
 from filemanager.notifications import is_valid_server_url, is_valid_topic
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
+from filemanager.remote import DEFAULT_PORT as DEFAULT_SSH_PORT, UnknownHostKeyError, check_remote_folder, forget_unused_password
 from filemanager.tasks import (
-    delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_in_file_manager, sources_overlap,
+    delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_file as show_file_of_source, sources_overlap,
 )
 
 PAGES_FOLDER = Path(__file__).parent / "webui"
@@ -42,14 +42,26 @@ class SourceData(BaseModel):
     id: int
     name: str
     path: str
+    """The folder as it is shown to the user, with the server if it is remote."""
+    is_remote: bool
     ocr_enabled: bool
     file_count: int
     size_bytes: int
+
+class NewRemote(BaseModel):
+    host: str
+    port: int = Field(DEFAULT_SSH_PORT, ge=1, le=65535)
+    username: str
+    password: str = ""
+    """Empty to log in with an SSH key."""
+    trusted_fingerprint: str | None = None
+    """Set once the user has confirmed the key of an unknown server."""
 
 class NewSource(BaseModel):
     name: str
     path: str
     ocr_enabled: bool = True
+    remote: NewRemote | None = None
 
 class OcrSetting(BaseModel):
     enabled: bool
@@ -129,7 +141,6 @@ class TypeStats(BaseModel):
     suffixes: list[tuple[str, int]]
 
 class Statistics(BaseModel):
-    max_file_size: int
     types: list[TypeStats]
 
 class SnippetPart(BaseModel):
@@ -226,7 +237,7 @@ def find_source(connection: Connection, source_id: int) -> Source:
 def to_source_data(source: Source, totals: tuple[int, int]) -> SourceData:
     assert source.id is not None
     return SourceData(
-        id=source.id, name=source.name, path=source.path, ocr_enabled=source.ocr_enabled,
+        id=source.id, name=source.name, path=source.location, is_remote=source.remote is not None, ocr_enabled=source.ocr_enabled,
         file_count=totals[0], size_bytes=totals[1],
     )
 
@@ -290,6 +301,9 @@ def create_source(data: NewSource, connection: ConnectionDependency) -> SourceDa
     raw_path = data.path.strip()
     if not name:
         raise HTTPException(422, "Please enter a name.")
+    if data.remote is not None:
+        source = create_remote_source(name, raw_path, data.ocr_enabled, data.remote)
+        return to_source_data(add_source(connection, source), (0, 0))
     if not raw_path:
         raise HTTPException(422, "Please choose a folder.")
     path = expand_path(raw_path)
@@ -299,19 +313,28 @@ def create_source(data: NewSource, connection: ConnectionDependency) -> SourceDa
     source = add_source(connection, Source(id=None, name=name, path=str(path), ocr_enabled=ocr_enabled))
     return to_source_data(source, (0, 0))
 
+def create_remote_source(name: str, path: str, reads_text: bool, remote: NewRemote) -> Source:
+    host, username = remote.host.strip(), remote.username.strip()
+    if not host or not username:
+        raise HTTPException(422, "Please enter the server and the user name.")
+    login = RemoteLogin(host, remote.port, username, uses_password=bool(remote.password))
+    folder = check_remote_folder(login, path, remote.password or None, remote.trusted_fingerprint)
+    return Source(id=None, name=name, path=folder, ocr_enabled=reads_text, remote=login)
+
 @api.delete("/sources/{source_id}", status_code=204)
 def remove_source(source_id: int, connection: ConnectionDependency, jobs: JobsDependency) -> None:
     with jobs.lock:
         source = find_source(connection, source_id)
         jobs.check_not_indexing(source)
         delete_source(connection, source)
+        forget_unused_password(source, get_sources(connection))
 
 @api.put("/sources/{source_id}/ocr", status_code=204)
 def change_ocr(source_id: int, data: OcrSetting, connection: ConnectionDependency, jobs: JobsDependency) -> None:
-    if data.enabled and not is_ocr_installed():
-        raise HTTPException(409, OCR_MISSING_MESSAGE)
     with jobs.lock:
         source = find_source(connection, source_id)
+        if data.enabled and source.remote is None and not is_ocr_installed():
+            raise HTTPException(409, OCR_MISSING_MESSAGE)
         jobs.check_not_indexing(source)
         set_source_ocr(connection, source, data.enabled)
 
@@ -331,7 +354,6 @@ def reset_index(source_id: int, connection: ConnectionDependency, jobs: JobsDepe
 def read_statistics(source_id: int, connection: ConnectionDependency) -> Statistics:
     stats = get_file_type_stats(connection, find_source(connection, source_id))
     return Statistics(
-        max_file_size=MAX_FILE_SIZE,
         types=[
             TypeStats(name=s.name, file_count=s.file_count, size_bytes=s.size_bytes, suffixes=s.suffixes.most_common())
             for s in stats
@@ -372,7 +394,7 @@ def list_comparable_sources(source_id: int, connection: ConnectionDependency, jo
         return None
 
     return [
-        ComparableSource(id=other.id, name=other.name, path=other.path, reason=find_reason(other))
+        ComparableSource(id=other.id, name=other.name, path=other.location, reason=find_reason(other))
         for other in get_sources(connection) if other.id is not None and other.id != source_id
     ]
 
@@ -428,7 +450,7 @@ def show_file(file_id: int, connection: ConnectionDependency) -> None:
     file = get_file(connection, file_id)
     if file is None:
         raise HTTPException(404, "This file is not in the index anymore.")
-    show_in_file_manager(Path(file.path))
+    show_file_of_source(file, find_source(connection, file.source_id))
 
 # Development folders
 
@@ -593,7 +615,12 @@ def create_app(database_path: str) -> FastAPI:
     def answer_error(status: int) -> Callable[[Request, Exception], JSONResponse]:
         return lambda _, error: JSONResponse({"detail": str(error)}, status)
 
+    def ask_for_trust(_: Request, error: Exception) -> JSONResponse:
+        assert isinstance(error, UnknownHostKeyError)
+        return JSONResponse({"detail": str(error), "fingerprint": error.fingerprint}, 409)
+
     app.add_exception_handler(ConflictError, answer_error(409))
+    app.add_exception_handler(UnknownHostKeyError, ask_for_trust)
     app.add_exception_handler(OSError, answer_error(500))
     app.add_exception_handler(DatabaseError, answer_error(500))
 

@@ -1,12 +1,15 @@
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import shutil
 from sqlite3 import Connection
 import sys
 
 from filemanager.crawler import remove_missing_files
 from filemanager.entities import DevFolder, Source
+from filemanager.remote import RemoteDrive, RemoteDrives, RemoteEntry, RemoteError
 
 GIT_FOLDER = ".git"
 
@@ -16,43 +19,78 @@ DEV_FOLDER_NAMES = {
     ".next", ".nuxt", ".svelte-kit", ".parcel-cache", ".turbo",
 }
 
-def _is_nuget_folder(path: Path) -> bool:
+@dataclass
+class FolderContent:
+    """The names of the folders and files in a folder."""
+    folders: list[str]
+    files: set[str]
+
+ReadFolder = Callable[[str], FolderContent]
+"""Lists a folder on this computer or on a server, so that the same rules apply to both. Can raise an OSError."""
+
+def read_local_folder(path: str) -> FolderContent:
+    content = FolderContent([], set())
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if entry.is_dir():
+                content.folders.append(entry.name)
+            elif entry.is_file():
+                content.files.add(entry.name)
+    return content
+
+def to_folder_content(entries: list[RemoteEntry]) -> FolderContent:
+    return FolderContent([entry.name for entry in entries if entry.is_folder], {entry.name for entry in entries if entry.is_file})
+
+def _is_virtual_environment(path: str, siblings: set[str], read: ReadFolder) -> bool:
+    return "pyvenv.cfg" in read(path).files
+
+def _is_build_folder(path: str, siblings: set[str], read: ReadFolder) -> bool:
+    return not siblings.isdisjoint({"Cargo.toml", "pom.xml"})
+
+def _is_gradle_folder(path: str, siblings: set[str], read: ReadFolder) -> bool:
+    return not siblings.isdisjoint({"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"})
+
+def _is_nuget_folder(path: str, siblings: set[str], read: ReadFolder) -> bool:
     """
     Whether a folder only contains packages restored by NuGet, each stored like Foo.1.0.0/Foo.1.0.0.nupkg.
 
     Every subfolder is checked, because JavaScript monorepos keep their own source code in a folder called packages.
     """
-    try:
-        packages = [entry for entry in path.iterdir() if entry.is_dir()]
-        return bool(packages) and all((package / f"{package.name}.nupkg").is_file() for package in packages)
-    except OSError:
-        return False
+    packages = read(path).folders
+    return bool(packages) and all(f"{name}.nupkg" in read(posixpath.join(path, name)).files for name in packages)
 
 # These names can also belong to ordinary folders, or to a folder with settings like ~/.gradle,
 # so something else has to show that a tool created them.
-DEV_FOLDER_CHECKS: dict[str, Callable[[Path], bool]] = {
-    "venv": lambda path: (path / "pyvenv.cfg").is_file(),
-    "env": lambda path: (path / "pyvenv.cfg").is_file(),
-    "target": lambda path: any((path.parent / name).is_file() for name in ("Cargo.toml", "pom.xml")),
-    ".gradle": lambda path: any(
-        (path.parent / name).is_file()
-        for name in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
-    ),
+DEV_FOLDER_CHECKS: dict[str, Callable[[str, set[str], ReadFolder], bool]] = {
+    "venv": _is_virtual_environment,
+    "env": _is_virtual_environment,
+    "target": _is_build_folder,
+    ".gradle": _is_gradle_folder,
     "packages": _is_nuget_folder,
 }
 
-def is_dev_folder(path: Path) -> bool:
-    if path.name in DEV_FOLDER_NAMES:
+def is_dev_folder(path: str, siblings: set[str], read: ReadFolder) -> bool:
+    """Whether a development tool created a folder. The siblings are the names of the files next to it."""
+    name = posixpath.basename(path)
+    if name in DEV_FOLDER_NAMES:
         return True
-    check = DEV_FOLDER_CHECKS.get(path.name)
-    return check is not None and check(path)
+    check = DEV_FOLDER_CHECKS.get(name)
+    if check is None:
+        return False
+    try:
+        return check(path, siblings, read)
+    except RemoteError:
+        raise  # The connection does not work, which says nothing about the folder.
+    except OSError:
+        return False
 
 def measure_folder(path: Path) -> tuple[int, int]:
     """Returns the number of files in a folder and their total size in bytes. Files that cannot be read are left out."""
     file_count = 0
     size_bytes = 0
-    for folder, _, names in os.walk(path):
-        for name in names:
+    for folder, folder_names, names in os.walk(path):
+        # Links to folders are deleted like files, so they count as such.
+        for name in [*names, *(name for name in folder_names if os.path.islink(os.path.join(folder, name)))]:
             try:
                 size_bytes += os.lstat(os.path.join(folder, name)).st_size
             except OSError:
@@ -62,25 +100,31 @@ def measure_folder(path: Path) -> tuple[int, int]:
 
 def find_dev_folders(source: Source) -> Iterator[DevFolder]:
     """
-    Finds the development folders of a source on disk, whether they are indexed or not.
+    Finds the development folders of a source, whether they are indexed or not.
 
     Folders inside of a development folder are not listed separately. Symbolic links are not followed or listed.
     Other hidden folders are not searched, because installed programs keep their own node_modules
     and the like there, for example ~/.nvm or ~/.vscode.
     """
+    if source.remote is not None:
+        with RemoteDrive(source.remote) as drive:
+            yield from _find_remote_dev_folders(drive, source)
+        return
+
     source_path = Path(source.path)
     if not source_path.is_dir():
         raise FileNotFoundError(f"The folder {source_path} does not exist or is not available.")
     # Deleting the environment this app runs in would break it.
     own_environment = Path(sys.prefix).resolve()
 
-    for folder, names, _ in os.walk(source_path):
+    for folder, names, files in os.walk(source_path):
+        siblings = set(files)
         searched: list[str] = []
         for name in sorted(names):
             path = Path(folder, name)
             if path.is_symlink():
                 continue
-            if is_dev_folder(path):
+            if is_dev_folder(str(path), siblings, read_local_folder):
                 if not own_environment.is_relative_to(path.resolve()):
                     yield DevFolder(str(path), name, *measure_folder(path))
             elif not name.startswith("."):
@@ -88,13 +132,82 @@ def find_dev_folders(source: Source) -> Iterator[DevFolder]:
         # os.walk only continues with the folders that are left in this list.
         names[:] = searched
 
-def delete_dev_folder(connection: Connection, folder: DevFolder) -> None:
+def _find_remote_dev_folders(drive: RemoteDrive, source: Source) -> Iterator[DevFolder]:
+    def read(path: str) -> FolderContent:
+        return to_folder_content(drive.list_folder(path))
+
+    found: list[RemoteEntry] = []
+
+    def choose_folders(_: str, entries: list[RemoteEntry]) -> list[RemoteEntry]:
+        siblings = to_folder_content(entries).files
+        searched: list[RemoteEntry] = []
+        for entry in entries:
+            if not entry.is_folder:
+                continue
+            if is_dev_folder(entry.path, siblings, read):
+                found.append(entry)
+            elif not entry.name.startswith("."):
+                searched.append(entry)
+        return searched
+
+    try:
+        for _ in drive.walk(source.path, choose_folders):
+            while found:
+                entry = found.pop()
+                yield DevFolder(entry.path, entry.name, *_measure_remote_folder(drive, entry.path))
+    except FileNotFoundError as error:
+        raise FileNotFoundError(f"The folder {source.location} does not exist.") from error
+
+def _measure_remote_folder(drive: RemoteDrive, path: str) -> tuple[int, int]:
+    """Like measure_folder, for a folder on a server."""
+    file_count = 0
+    size_bytes = 0
+    try:
+        for _, entries in drive.walk(path, lambda _, entries: [entry for entry in entries if entry.is_folder]):
+            for entry in entries:
+                if not entry.is_folder:
+                    file_count += 1
+                    size_bytes += entry.size_bytes
+    except (FileNotFoundError, PermissionError):
+        pass  # The folder itself cannot be read.
+    return file_count, size_bytes
+
+def delete_dev_folder(connection: Connection, source: Source, folder: DevFolder, drives: RemoteDrives) -> None:
     """
-    Deletes a folder from disk and its files from the index of every source.
+    Deletes a folder of a source from disk and its files from the index of every source.
 
     Raises an OSError if it could not be deleted completely. The files that are gone are removed from the index even then.
     """
+    if source.remote is not None:
+        _delete_remote_dev_folder(connection, source, folder, drives)
+        return
     try:
         shutil.rmtree(folder.path)
     finally:
         remove_missing_files(connection, folder.path)
+
+def _delete_remote_dev_folder(connection: Connection, source: Source, folder: DevFolder, drives: RemoteDrives) -> None:
+    assert source.remote is not None
+    drive = drives.get(source.remote)
+    check_remote_dev_folder(drive, source, folder.path)
+    try:
+        drive.remove_folder(folder.path)
+    finally:
+        # Also raises if the connection is lost. Then the index stays as it is, until the source is indexed again.
+        try:
+            drive.get_entry(folder.path)
+        except FileNotFoundError:
+            remove_missing_files(connection, folder.path, source.remote, lambda _: True)
+        else:
+            remove_missing_files(connection, folder.path, source.remote, drive.is_missing)
+
+def check_remote_dev_folder(drive: RemoteDrive, source: Source, path: str) -> None:
+    """Raises an OSError if a folder is not, or no longer, a development folder in the source."""
+    parent = posixpath.dirname(path)
+    is_inside = path != source.path and PurePosixPath(path).is_relative_to(source.path)
+    # The second part makes sure that no folder above it was replaced by a link to somewhere else.
+    if not is_inside or posixpath.normpath(path) != path or drive.resolve(parent) != parent:
+        raise RemoteError(f"{path} is not in the folder {source.path} anymore.")
+    siblings = to_folder_content(drive.list_folder(parent)).files
+    if not drive.get_entry(path).is_folder or not is_dev_folder(path, siblings, lambda p: to_folder_content(drive.list_folder(p))):
+        raise RemoteError(f"{path} is not a development folder anymore. Search again to update the list.")

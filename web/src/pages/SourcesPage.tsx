@@ -57,17 +57,20 @@ export function SourcesPage() {
       key: 'ocr_enabled',
       header: 'OCR',
       width: pixel(72),
-      renderCell: source => (
-        <Switch
-          label={`Read text in the images of ${source.name}`}
-          isLabelHidden
-          size="sm"
-          value={isOcrInstalled && source.ocr_enabled}
-          isDisabled={!isOcrInstalled || findProgress(source) !== undefined}
-          disabledMessage={isOcrInstalled ? undefined : OCR_MISSING_MESSAGE}
-          changeAction={enabled => changeOcr(source, enabled)}
-        />
-      ),
+      renderCell: source => {
+        const isAvailable = isOcrInstalled || source.is_remote;
+        return (
+          <Switch
+            label={`Read text in the ${source.is_remote ? 'PDFs and images' : 'images'} of ${source.name}`}
+            isLabelHidden
+            size="sm"
+            value={isAvailable && source.ocr_enabled}
+            isDisabled={!isAvailable || findProgress(source) !== undefined}
+            disabledMessage={isAvailable ? undefined : OCR_MISSING_MESSAGE}
+            changeAction={enabled => changeOcr(source, enabled)}
+          />
+        );
+      },
     },
     {
       key: 'file_count',

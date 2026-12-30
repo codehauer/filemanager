@@ -50,6 +50,8 @@ def is_handbrake_installed() -> bool:
 
 def find_dvd_folders(source: Source) -> list[Path]:
     """Returns the folders of a source that contain a VIDEO_TS folder with videos. Symbolic links and the trash are left out."""
+    if source.remote is not None:
+        raise OSError("DVDs can only be converted if they are on this computer.")
     source_path = Path(source.path)
     if not source_path.is_dir():
         raise FileNotFoundError(f"The folder {source_path} does not exist or is not available.")

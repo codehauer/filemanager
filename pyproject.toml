@@ -12,6 +12,8 @@ classifiers = [
 ]
 dependencies = [
     "fastapi>=0.170.2",
+    "keyring>=25.7.0",
+    "paramiko>=5.1.0",
     "pypdfium2>=5.16.0",
     "textual>=8.2.8",
     "textual-fspicker>=1.1.0",
@@ -27,6 +29,7 @@ ocr = [
 [dependency-groups]
 dev = [
     "pyright>=1.1.414",
+    "types-paramiko>=5.1.0.20261226",
 ]
 
 [project.scripts]

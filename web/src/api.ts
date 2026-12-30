@@ -5,7 +5,10 @@ import {queryOptions, useQuery} from '@tanstack/react-query';
 export interface Source {
   id: number;
   name: string;
+  /** Only for showing it. Includes the server if the source is remote. */
   path: string;
+  is_remote: boolean;
+  /** For remote sources, whether text is read in PDFs and images. Otherwise only in images. */
   ocr_enabled: boolean;
   file_count: number;
   size_bytes: number;
@@ -88,7 +91,6 @@ export interface TypeStats {
 }
 
 export interface Statistics {
-  max_file_size: number;
   types: TypeStats[];
 }
 
@@ -148,6 +150,16 @@ export interface FolderListing {
   folders: {name: string; path: string}[];
 }
 
+export class ApiError extends Error {
+  /** The key of an unknown server that the user has to confirm, before the request can be repeated with it. */
+  readonly fingerprint: string | undefined;
+
+  constructor(message: string, fingerprint?: string) {
+    super(message);
+    this.fingerprint = fingerprint;
+  }
+}
+
 export async function request<T = void>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
   let response: Response;
   try {
@@ -162,17 +174,21 @@ export async function request<T = void>(method: 'GET' | 'POST' | 'PUT' | 'DELETE
   }
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(readErrorDetail(text) ?? `The server answered with error ${response.status}.`);
+    const {detail, fingerprint} = readError(text);
+    throw new ApiError(detail ?? `The server answered with error ${response.status}.`, fingerprint);
   }
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-function readErrorDetail(text: string): string | undefined {
+function readError(text: string): {detail?: string; fingerprint?: string} {
   try {
-    const detail: unknown = JSON.parse(text).detail;
-    return typeof detail === 'string' ? detail : undefined;
+    const {detail, fingerprint} = JSON.parse(text);
+    return {
+      detail: typeof detail === 'string' ? detail : undefined,
+      fingerprint: typeof fingerprint === 'string' ? fingerprint : undefined,
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 

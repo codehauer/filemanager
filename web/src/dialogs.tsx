@@ -8,13 +8,14 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {Layout, LayoutContent, LayoutFooter} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
+import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {VStack} from '@astryxdesign/core/VStack';
-import {Check, CornerLeftUp, Folder, FolderOpen, House, Plus, Save, X, type LucideIcon} from 'lucide-react';
+import {Check, CornerLeftUp, Folder, FolderOpen, House, KeyRound, Plus, Save, X, type LucideIcon} from 'lucide-react';
 import {useState, type ReactNode} from 'react';
 
-import {OCR_MISSING_MESSAGE, request, sourcesQuery, useIsOcrInstalled, type FolderListing, type Settings, type Source} from './api';
-import {errorMessage, useNotify} from './components';
+import {ApiError, OCR_MISSING_MESSAGE, request, sourcesQuery, useIsOcrInstalled, type FolderListing, type Settings, type Source} from './api';
+import {ConfirmDialog, errorMessage, useNotify} from './components';
 
 interface FormDialogProps {
   title: string;
@@ -64,21 +65,40 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
   const isOcrInstalled = useIsOcrInstalled();
   const [isOcrWanted, setIsOcrWanted] = useState(true);
   const isOcrEnabled = isOcrInstalled && isOcrWanted;
+  const [isRemote, setIsRemote] = useState(false);
+  const [remote, setRemote] = useState({host: '', port: '23', username: '', password: ''});
+  const [isReadingText, setIsReadingText] = useState(false);
+  const [fingerprint, setFingerprint] = useState<string>();
   const [error, setError] = useState<string>();
   const [isBrowsing, setIsBrowsing] = useState(false);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const notify = useNotify();
 
-  async function submit() {
+  async function submit(trustedFingerprint?: string) {
+    setError(undefined);
+    const port = Number(remote.port);
+    if (isRemote && !(Number.isInteger(port) && port >= 1 && port <= 65535)) {
+      setError('Please enter a port between 1 and 65535.');
+      return;
+    }
     try {
-      const source = await request<Source>('POST', '/sources', {name, path, ocr_enabled: isOcrEnabled});
+      const source = await request<Source>('POST', '/sources', {
+        name,
+        path,
+        ocr_enabled: isRemote ? isReadingText : isOcrEnabled,
+        remote: isRemote ? {...remote, port, trusted_fingerprint: trustedFingerprint} : undefined,
+      });
       await queryClient.invalidateQueries(sourcesQuery);
       onClose();
       notify(`Added ${source.name}`, 'Index it to find its files.');
       await navigate({to: '/sources/$sourceId', params: {sourceId: String(source.id)}});
     } catch (caught) {
-      setError(errorMessage(caught));
+      if (caught instanceof ApiError && caught.fingerprint) {
+        setFingerprint(caught.fingerprint);
+      } else {
+        setError(errorMessage(caught));
+      }
     }
   }
 
@@ -101,13 +121,59 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
         submitIcon={Plus}
         error={error}
         onClose={onClose}
-        onSubmit={submit}
+        onSubmit={() => submit()}
       >
+        <SegmentedControl
+          label="Where the folder is"
+          value={isRemote ? 'remote' : 'local'}
+          onChange={value => {
+            setIsRemote(value === 'remote');
+            setError(undefined);
+          }}
+        >
+          <SegmentedControlItem value="local" label="This computer" />
+          <SegmentedControlItem value="remote" label="Remote drive (SSH)" />
+        </SegmentedControl>
+        {isRemote && (
+          <>
+            <HStack gap={2}>
+              <div className="grow">
+                <TextInput
+                  label="Server"
+                  placeholder="e.g. u12345.your-storagebox.de"
+                  value={remote.host}
+                  onChange={host => setRemote({...remote, host})}
+                />
+              </div>
+              <TextInput label="Port" width={96} value={remote.port} onChange={port => setRemote({...remote, port})} />
+            </HStack>
+            <TextInput
+              label="User name"
+              placeholder="e.g. u12345"
+              value={remote.username}
+              onChange={username => setRemote({...remote, username})}
+            />
+            <TextInput
+              label="Password"
+              type="password"
+              description="Leave empty to use your SSH key. Passwords are kept in the keyring of your system."
+              value={remote.password}
+              onChange={password => setRemote({...remote, password})}
+              onEnter={() => void submit()}
+            />
+          </>
+        )}
         <HStack gap={2} vAlign="end">
           <div className="grow">
-            <TextInput label="Folder" placeholder="e.g. ~/Downloads" value={path} onChange={setPath} onEnter={() => void submit()} />
+            <TextInput
+              label="Folder"
+              placeholder={isRemote ? 'Leave empty for the home folder' : 'e.g. ~/Downloads'}
+              value={path}
+              onChange={setPath}
+              onEnter={() => void submit()}
+            />
           </div>
-          <Button label="Browse…" icon={<Icon icon={FolderOpen} size="sm" />} onClick={() => setIsBrowsing(true)} />
+          {!isRemote && <Button label="Browse…" icon={<Icon icon={FolderOpen} size="sm" />} onClick={() => setIsBrowsing(true)} />}
         </HStack>
         <TextInput
           label="Name"
@@ -116,14 +182,35 @@ export function AddSourceDialog({onClose}: {onClose: () => void}) {
           onChange={setName}
           onEnter={() => void submit()}
         />
-        <CheckboxInput
-          label="Read text in images (OCR)"
-          description={isOcrInstalled ? 'Makes indexing slower.' : OCR_MISSING_MESSAGE}
-          value={isOcrEnabled}
-          isDisabled={!isOcrInstalled}
-          onChange={setIsOcrWanted}
-        />
+        {isRemote ? (
+          <CheckboxInput
+            label="Read text in PDFs and images"
+            description="Needed for searching. Downloads these files one by one while indexing. Nothing else is downloaded."
+            value={isReadingText}
+            onChange={setIsReadingText}
+          />
+        ) : (
+          <CheckboxInput
+            label="Read text in images (OCR)"
+            description={isOcrInstalled ? 'Makes indexing slower.' : OCR_MISSING_MESSAGE}
+            value={isOcrEnabled}
+            isDisabled={!isOcrInstalled}
+            onChange={setIsOcrWanted}
+          />
+        )}
       </FormDialog>
+      {fingerprint && (
+        <ConfirmDialog
+          title="Unknown server"
+          message={`You connect to ${remote.host} for the first time. Its key has this fingerprint:`}
+          subject={fingerprint}
+          warning="Compare it with the one that your provider shows. If they differ, someone could be intercepting the connection."
+          actionLabel="Trust this server"
+          actionIcon={KeyRound}
+          onClose={() => setFingerprint(undefined)}
+          onConfirm={() => submit(fingerprint)}
+        />
+      )}
       {isBrowsing && <FolderDialog start={path} onClose={() => setIsBrowsing(false)} onChoose={chooseFolder} />}
     </>
   );

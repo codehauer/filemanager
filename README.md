@@ -8,6 +8,7 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 
 - **Two interfaces**: a terminal app for the keyboard and a web app for the mouse, with the same features and the same index.
 - **Sources**: register any folder under a name. Type the path or pick it in a folder browser.
+- **Remote drives**: add a folder on a [Hetzner Storage Box](https://www.hetzner.com/storage/storage-box/) or another SSH server as a source. The server hashes the files itself, so they are not downloaded.
 - **Background indexing**: files are hashed in a background thread with a live progress bar, so the UI keeps responding. Several sources can be indexed at once.
 - **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file. Optional, and can be turned off per source.
 - **PDF text**: text in PDF files is extracted with [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) while indexing and stored with the file.
@@ -88,6 +89,21 @@ These steps are for the terminal app. In the web app, all actions are buttons: c
 7. Press `t` to see how many files of each type the selected source has.
 8. Press `f` to find the development folders in the selected source. All of them are selected at first; deselect the ones to keep, then press `x` to delete the rest.
 9. Press `v` to find the DVDs in the selected source. Deselect the ones to keep as they are, then press `c` to convert the rest. The progress appears at the bottom of the main screen. Press `v` again to stop.
+
+### Remote drives
+
+A source can also be a folder on another computer that is reachable over SSH. The server needs SFTP and the `sha256sum` command.
+
+For a Hetzner Storage Box:
+
+1. Turn on *SSH Support* for it in the Hetzner Console, and *External Reachability* if you are not in Hetzner's network.
+2. Put your public SSH key in `.ssh/authorized_keys` on the Storage Box, or use its password instead.
+3. Add a source and choose the remote drive. The server is `u12345.your-storagebox.de`, the port `23` and the user name `u12345`. Leave the folder empty to use everything on it.
+4. The first time, compare the fingerprint that is shown with the one that Hetzner gives for your Storage Box, and confirm it.
+
+SSH keys are taken from the SSH agent, `~/.ssh` and `~/.ssh/config`. Keys with a passphrase have to be in the agent. Passwords are stored in the keyring of your system, never in the database.
+
+Everything works like for local sources, including comparing a local source with a remote one, except for converting DVDs.
 
 ### Phone notifications
 
@@ -175,35 +191,39 @@ These are for the terminal app.
 - Indexing walks the source folder recursively and stores each file's path, size and SHA-256 hash.
 - Files are hashed in parallel on all CPU cores. Reading text from images and PDFs still happens one file at a time.
 - Images (BMP, JPEG, PNG, TIFF, WebP) are also searched for text, unless OCR is not installed or turned off for the source. Installing OCR or changing the setting only affects images indexed afterwards. To read the images that are already in the index, reset it and index the source again. The OCR models are downloaded the first time an image is indexed. Large photos can take many seconds each.
-- Text is also extracted from PDFs, regardless of the OCR setting. Scanned PDFs without a text layer are stored without text.
+- Text is also extracted from PDFs, regardless of the OCR setting. Only on remote drives, one setting applies to both. Scanned PDFs without a text layer are stored without text.
 - The search uses SQLite's [FTS5](https://www.sqlite.org/fts5.html). A file has to contain all searched words. Words also match longer words that start with them (`rech` finds `Rechnung`), but not ones that only contain them. Case and accents are ignored, and `"quoted phrases"` have to match exactly. The best 100 matches are shown.
-- Files larger than **100 MiB** are skipped. They are missing from the statistics too, which mostly affects videos.
+- Files of any size are indexed. Text is only read from PDFs and images up to **100 MiB**.
+- Files on remote drives are listed over SFTP and hashed by the server with `sha256sum`. Only names, sizes and hashes are transferred. If reading text is turned on for the source, which it is not by default, PDFs and images are downloaded one at a time to a temporary file, which is deleted right away. Symbolic links are left out.
+- If the connection to a server is lost while indexing, files that are done stay in the index. Files that the server cannot hash are reported at the end.
 - The statistics tell file types apart by extension only. Unknown extensions and files without one are listed as *Other*.
 - Trash folders of drives, like `.Trash-1000`, are left out when indexing and when searching for DVDs. Files from them that are already in the index are removed the next time the source is indexed.
 - Re-indexing a source adds files whose path is not in the index yet and removes files that no longer exist on disk. Moved or renamed files are removed under their old path and added under the new one. Files whose content was changed outside the app are not noticed.
 - If the source folder itself is missing, for example because a drive is not connected, indexing fails and the index is kept.
-- The duplicates view (`d`) searches **within one source**, comparing (`c`) searches **across two sources**. Comparing lists only files that exist in both, with all of their copies. Sources whose folders overlap cannot be compared, because they share the same files on disk.
-- Before a duplicate is deleted, it is compared with the other copies on disk. If no identical copy is left, for example because the index is outdated, the file is kept. This also applies to bulk deletion, except for groups in which you selected all copies and agreed to delete them.
+- The duplicates view (`d`) searches **within one source**, comparing (`c`) searches **across two sources**. Comparing lists only files that exist in both, with all of their copies. Sources whose folders overlap cannot be compared, because they share the same files on disk. For the same reason, two remote sources on one server can only be compared if they use the same login, and a Storage Box cannot be compared with its sub-accounts.
+- If you have also mounted a remote drive as a folder, a file in it could be the same one as on the remote source. Files on mounted network drives therefore do not count as copies of remote files when deleting.
+- Before a duplicate is deleted, it is compared with the other copies on disk. If one of them is on a remote drive, both are hashed again instead. If no identical copy is left, for example because the index is outdated, the file is kept. This also applies to bulk deletion, except for groups in which you selected all copies and agreed to delete them.
 - Resetting a source removes all of its files from the index, but keeps the source and its settings. Indexing it again then picks up changed files and extracts all text from scratch.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
 - Development folders are searched on disk, so the source does not have to be indexed. These are found:
   - by name: `.git`, `.venv`, `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`, `.next`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.turbo`
   - only if they belong to a project: `venv` and `env` with a `pyvenv.cfg`, `target` next to a `Cargo.toml` or `pom.xml`, `.gradle` next to a Gradle build file, `packages` (Visual Studio / C#) if every folder in it is a NuGet package with its `.nupkg` file
 - Other hidden folders are not searched for development folders, because installed programs like `~/.nvm` keep their own there. Symbolic links and the environment filemanager itself runs in are left out too.
+- On remote drives, counting the files in development folders takes longer, because every folder has to be listed. They are deleted with `rm` on the server. Folders whose path has spaces or special characters are deleted file by file over SFTP, because restricted shells could misunderstand such a path.
 - Deleting development folders removes them from disk **and** their files from the index of all sources. This cannot be undone. Most of them can be created again by their tools, but deleting `.git` loses the history of the repository, including commits that were never pushed.
 - DVDs are converted one at a time with HandBrake, to H.264 video at quality 20. All audio tracks, subtitles and chapters are kept. AC3, AAC and MP3 audio is copied, other formats are converted to AAC. Not all players show the subtitles, since they are stored as pictures.
 - Only the longest title of a DVD is converted, unless you switch it to all titles. The others, like extras, are lost when the folder is deleted. Titles shorter than 10 seconds are always ignored.
 - `Film/VIDEO_TS` becomes `Film.mp4` next to the `Film` folder, which is deleted. If `Film` contains other files too, or is the source folder itself, it is kept with the mp4 inside, and only the DVD files are deleted. With several titles, the files are called `Film - Title 1.mp4` and so on. Existing files are never overwritten.
 - A DVD is only deleted after its mp4 files were checked to have the full length and all audio tracks. If anything fails, or converting is stopped, the DVD is kept.
 - Copy protected DVDs cannot be converted. DVDs with titles that cannot be read are not selected at first, because their film could be missing.
-- A source cannot be indexed while its DVDs are being converted. The new mp4 files are added to the index the next time it is indexed, unless they are larger than 100 MiB.
+- A source cannot be indexed while its DVDs are being converted. The new mp4 files are added to the index the next time it is indexed.
 - Deleting a file removes it from disk **and** from the index. This cannot be undone.
 
 The database has three tables, plus the search index `files_fts`, which triggers keep in sync with `files`:
 
 | Table | Columns |
 | --- | --- |
-| `sources` | `id`, `name`, `path`, `ocr_enabled` |
+| `sources` | `id`, `name`, `path`, `ocr_enabled`, and for remote drives `host`, `port`, `username`, `uses_password` |
 | `files` | `id`, `source_id`, `path`, `size_bytes`, `hash`, `text_content` (optional) |
 | `settings` | `key`, `value` |
 
@@ -214,6 +234,7 @@ src/filemanager/
 ├── entities.py       # File and Source dataclasses
 ├── database.py       # SQLite schema and queries
 ├── crawler.py        # Walks a source, hashes its files and reads text from images and PDFs
+├── remote.py         # Lists, hashes and deletes files on SSH servers
 ├── devfolders.py     # Finds and deletes development folders like node_modules
 ├── dvd.py            # Finds DVD folders and converts them to mp4 with HandBrake
 ├── ocr.py            # Reads text from images with PaddleOCR

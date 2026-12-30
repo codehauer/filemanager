@@ -29,8 +29,8 @@ export function useChangeOcr() {
     }, `Could not change ${source.name}`);
     if (changed) {
       notify(
-        `OCR ${enabled ? 'enabled' : 'disabled'} for ${source.name}`,
-        'Applies to newly indexed images. Files already in the index stay as they are.',
+        `${source.is_remote ? 'Reading text' : 'OCR'} ${enabled ? 'enabled' : 'disabled'} for ${source.name}`,
+        `Applies to newly indexed ${source.is_remote ? 'PDFs and images' : 'images'}. Files already in the index stay as they are.`,
       );
     }
   };
@@ -46,6 +46,8 @@ export function SourceMenu({source}: {source: Source}) {
   const navigate = useNavigate();
   const notify = useNotify();
   const run = useRun();
+  const turn = source.ocr_enabled ? 'off' : 'on';
+  const ocrLabel = source.is_remote ? `Turn reading text ${turn}` : isOcrInstalled ? `Turn OCR ${turn}` : 'OCR is not installed';
   const subject = `${source.name} (${plural(source.file_count, 'indexed file')})\n${source.path}`;
 
   async function reset() {
@@ -72,9 +74,9 @@ export function SourceMenu({source}: {source: Source}) {
         alignment="end"
         items={[
           {
-            label: !isOcrInstalled ? 'OCR is not installed' : source.ocr_enabled ? 'Turn OCR off' : 'Turn OCR on',
+            label: ocrLabel,
             icon: ScanText,
-            isDisabled: isIndexing || !isOcrInstalled,
+            isDisabled: isIndexing || !(isOcrInstalled || source.is_remote),
             onClick: () => void changeOcr(source, !source.ocr_enabled),
           },
           {

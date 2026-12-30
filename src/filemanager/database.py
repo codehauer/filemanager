@@ -1,7 +1,7 @@
 from dataclasses import replace
 from pathlib import Path
 from sqlite3 import Connection
-from filemanager.entities import DEFAULT_NTFY_SERVER, File, NtfySettings, SearchResult, Source
+from filemanager.entities import DEFAULT_NTFY_SERVER, File, NtfySettings, RemoteLogin, SearchResult, Source
 from filemanager.search import create_snippet, parse_search, to_fts_query
 
 def get_default_database_path() -> str:
@@ -21,7 +21,11 @@ statements = [
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
         path TEXT NOT NULL,
-        ocr_enabled INTEGER NOT NULL DEFAULT 1
+        ocr_enabled INTEGER NOT NULL DEFAULT 1,
+        host TEXT,
+        port INTEGER,
+        username TEXT,
+        uses_password INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -82,6 +86,10 @@ def create_tables(connection: Connection) -> None:
     # Databases created by older versions do not have these columns yet.
     add_missing_column(connection, "files", "text_content", "TEXT")
     add_missing_column(connection, "sources", "ocr_enabled", "INTEGER NOT NULL DEFAULT 1")
+    add_missing_column(connection, "sources", "host", "TEXT")
+    add_missing_column(connection, "sources", "port", "INTEGER")
+    add_missing_column(connection, "sources", "username", "TEXT")
+    add_missing_column(connection, "sources", "uses_password", "INTEGER NOT NULL DEFAULT 0")
     create_search_index(connection)
 
 def create_search_index(connection: Connection) -> None:
@@ -152,13 +160,21 @@ def get_file_paths(connection: Connection, source_id: int) -> set[str]:
     rows: list[tuple[str]] = cursor.fetchall()
     return {path for (path,) in rows}
 
-def get_files_in_folder(connection: Connection, folder: str) -> list[tuple[int, str]]:
-    """Returns the source id and path of all indexed files below a folder, in every source."""
+def get_files_in_folder(connection: Connection, folder: str, remote: RemoteLogin | None = None) -> list[tuple[int, str]]:
+    """
+    Returns the source id and path of all indexed files below a folder, in every source on the same computer.
+
+    Paths on a server can look just like the ones on this computer, so they must not be mixed up.
+    """
     # "0" is the character after "/", so this range holds exactly the paths that start with "folder/".
     # Unlike LIKE it can use the index, for which the source ids have to be listed as well.
+    login = (None, None, None) if remote is None else (remote.host, remote.port, remote.username)
     return connection.execute(
-        "SELECT source_id, path FROM files WHERE source_id IN (SELECT id FROM sources) AND path >= ? AND path < ?",
-        (f"{folder}/", f"{folder}0"),
+        """
+        SELECT source_id, path FROM files
+        WHERE source_id IN (SELECT id FROM sources WHERE host IS ? AND port IS ? AND username IS ?) AND path >= ? AND path < ?
+        """,
+        (*login, f"{folder}/", f"{folder}0"),
     ).fetchall()
 
 def get_files_with_duplicates(connection: Connection, source_id: int) -> list[File]:
@@ -200,7 +216,12 @@ def delete_files_by_path(connection: Connection, source_id: int, paths: list[str
 
 def add_source(connection: Connection, source: Source) -> Source:
     cursor = connection.cursor()
-    cursor.execute("INSERT INTO sources (name, path, ocr_enabled) VALUES (?, ?, ?)", (source.name, source.path, source.ocr_enabled))
+    remote = source.remote
+    login = (None, None, None, False) if remote is None else (remote.host, remote.port, remote.username, remote.uses_password)
+    cursor.execute(
+        "INSERT INTO sources (name, path, ocr_enabled, host, port, username, uses_password) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (source.name, source.path, source.ocr_enabled, *login),
+    )
     connection.commit()
     return replace(source, id=cursor.lastrowid)
 
@@ -229,9 +250,15 @@ def delete_source(connection: Connection, source: Source) -> None:
 
 def get_sources(connection: Connection) -> list[Source]:
     cursor = connection.cursor()
-    cursor.execute("SELECT id, name, path, ocr_enabled FROM sources")
-    rows: list[tuple[int, str, str, int]] = cursor.fetchall()
-    return list(map(lambda s: Source(id=s[0], name=s[1], path=s[2], ocr_enabled=bool(s[3])), rows))
+    cursor.execute("SELECT id, name, path, ocr_enabled, host, port, username, uses_password FROM sources")
+    rows: list[tuple[int, str, str, int, str | None, int | None, str | None, int]] = cursor.fetchall()
+    sources: list[Source] = []
+    for id, name, path, ocr_enabled, host, port, username, uses_password in rows:
+        remote = None
+        if host is not None and port is not None and username is not None:
+            remote = RemoteLogin(host, port, username, bool(uses_password))
+        sources.append(Source(id=id, name=name, path=path, ocr_enabled=bool(ocr_enabled), remote=remote))
+    return sources
 
 def get_files(connection: Connection) -> list[File]:
     cursor = connection.cursor()

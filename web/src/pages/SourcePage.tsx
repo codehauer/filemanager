@@ -79,7 +79,8 @@ export function SourcePage() {
           </HStack>
         </HStack>
         <TabList value={pathname.split('/')[3] ?? ''} onChange={tab => void navigate({to: tab ? `${base}/${tab}` : base})} hasDivider>
-          {TABS.map(([value, label, icon]) => (
+          {/* DVDs would have to be downloaded completely to convert them. */}
+          {TABS.filter(([value]) => !(source.is_remote && value === 'dvds')).map(([value, label, icon]) => (
             <Tab key={value} value={value} label={label} icon={<Icon icon={icon} size="sm" />} />
           ))}
         </TabList>

@@ -24,12 +24,36 @@ class SearchResult:
     snippet: list[tuple[str, bool]]
     """The text around the matches, split into parts. The flag tells whether a part is a match."""
 
+class StoppedError(Exception):
+    """Work was stopped before it was done, because the app is being quit."""
+
+@dataclass(frozen=True)
+class RemoteLogin:
+    """How to log in to a server over SSH."""
+    host: str
+    port: int
+    username: str
+    uses_password: bool = field(default=False, compare=False)
+    """Whether the password in the keyring of the system is used instead of an SSH key."""
+
+    def __str__(self) -> str:
+        return f"{self.username}@{self.host}"
+
 @dataclass
 class Source:
     id: Optional[int]
     name: str
     path: str
+    """The absolute path of the folder, on the server if the source is remote."""
     ocr_enabled: bool = True
+    """Whether to read text in images. For remote sources also in PDFs, since both have to be downloaded for it."""
+    remote: RemoteLogin | None = None
+    """The server with the folder, or None if it is on this computer."""
+
+    @property
+    def location(self) -> str:
+        """The folder as it is shown to the user."""
+        return self.path if self.remote is None else f"{self.remote}:{self.path}"
 
 @dataclass
 class FileTypeStats:
