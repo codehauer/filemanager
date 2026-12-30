@@ -169,6 +169,7 @@ function FolderView({folder}: {folder: string}) {
               ? 'Folders are deleted with everything in them. This cannot be undone.'
               : 'This cannot be undone.'
           }
+          showsDeletion
           onClose={() => setAsking(undefined)}
           onConfirm={() => deleteItems(asking)}
         />

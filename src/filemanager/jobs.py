@@ -1,8 +1,8 @@
 """Runs the slow work of the web interface in background threads and keeps track of its progress."""
 
 from collections import deque
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Generator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import count
 from pathlib import Path
@@ -42,6 +42,16 @@ class IndexJob:
     """Unknown while the files are still being listed."""
 
 @dataclass
+class Deletion:
+    """The progress of deleting duplicates, or files and folders that were chosen in the file browser."""
+    total: int
+    done: int = 0
+    current_name: str = ""
+
+    def report(self, done: int, name: str) -> None:
+        self.done, self.current_name = done, name
+
+@dataclass
 class DevFolderJob:
     source: Source
     status: Literal["searching", "ready", "deleting", "failed"] = "searching"
@@ -77,6 +87,7 @@ class Jobs:
         self.dev_folders: dict[int, DevFolderJob] = {}
         self.dvds: dict[int, DvdJob] = {}
         self.converter: DvdConverter | None = None
+        self.deletion: Deletion | None = None
         self.revision = 0
         """Changes whenever background work has changed the index, so that pages know when to load it again."""
         self.messages: deque[Message] = deque(maxlen=50)
@@ -150,6 +161,17 @@ class Jobs:
     def check_not_converting(self, source: Source) -> None:
         if self.converter is not None and sources_overlap(source, self.converter.source):
             raise ConflictError("DVDs in this folder are being converted, try again when they are done.")
+
+    # Deleting files
+
+    @contextmanager
+    def track_deletion(self, total: int) -> Generator[Deletion]:
+        """Shows the progress of a deletion while it runs. The lock has to be held, so there is only one at a time."""
+        self.deletion = Deletion(total)
+        try:
+            yield self.deletion
+        finally:
+            self.deletion = None
 
     # Indexing
 

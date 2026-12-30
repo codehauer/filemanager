@@ -89,6 +89,11 @@ class ConversionProgress(BaseModel):
     eta_seconds: int | None
     is_stopping: bool
 
+class DeletionProgress(BaseModel):
+    done: int
+    total: int
+    current_name: str
+
 class MessageData(BaseModel):
     id: int
     title: str
@@ -99,6 +104,7 @@ class Activity(BaseModel):
     revision: int
     indexing: list[IndexProgress]
     conversion: ConversionProgress | None
+    deletion: DeletionProgress | None
     messages: list[MessageData]
     notices: list[MessageData]
 
@@ -311,6 +317,8 @@ def read_activity(jobs: JobsDependency) -> Activity:
             eta_seconds=converter.eta_seconds,
             is_stopping=converter.was_stopped,
         )
+    # Read only once, since it can end at any time.
+    deletion = jobs.deletion
     return Activity(
         revision=jobs.revision,
         indexing=[
@@ -318,6 +326,9 @@ def read_activity(jobs: JobsDependency) -> Activity:
             for source_id, job in list(jobs.indexing.items())
         ],
         conversion=conversion,
+        deletion=None if deletion is None else DeletionProgress(
+            done=deletion.done, total=deletion.total, current_name=deletion.current_name,
+        ),
         messages=[to_message_data(message) for message in list(jobs.messages)],
         notices=[to_message_data(message) for message in list(jobs.notices.values())],
     )
@@ -503,7 +514,11 @@ def delete_selected_duplicates(
             if file is None or file.source_id not in data.source_ids:
                 raise HTTPException(409, "The list is outdated, so nothing was deleted. Reload the page and try again.")
             files.append(file)
-        result = delete_duplicates(connection, files, data.source_ids, set(data.approved_ids))
+        with jobs.track_deletion(len(files)) as progress:
+            result = delete_duplicates(
+                connection, files, data.source_ids, set(data.approved_ids),
+                lambda done, file: progress.report(done, Path(file.path).name),
+            )
     return DeletedDuplicates(
         deleted_ids=[file.id for file in result.deleted if file.id is not None],
         kept=[KeptFile(path=file.path, reason=reason) for file, reason in result.kept],
@@ -558,8 +573,9 @@ def delete_folder_items(
         jobs.check_not_converting(source)
         items = {item.name: item.is_folder for item in data.items}
         # Not the connection for browsing, which could be closed in the middle of it.
-        with RemoteDrives() as drives:
-            result = delete_items(connection, source, data.folder, items, None if source.remote is None else drives.get(source.remote))
+        with RemoteDrives() as drives, jobs.track_deletion(len(items)) as progress:
+            drive = None if source.remote is None else drives.get(source.remote)
+            result = delete_items(connection, source, data.folder, items, drive, progress.report)
     return DeletedItems(deleted=result.deleted, failed=[FailedItem(name=name, reason=reason) for name, reason in result.failed])
 
 # Development folders

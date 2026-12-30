@@ -47,10 +47,18 @@ export interface Conversion {
   is_stopping: boolean;
 }
 
+/** Files that are being deleted right now. */
+export interface Deletion {
+  done: number;
+  total: number;
+  current_name: string;
+}
+
 export interface Activity {
   revision: number;
   indexing: IndexProgress[];
   conversion: Conversion | null;
+  deletion: Deletion | null;
   messages: Message[];
   notices: Message[];
 }
@@ -236,7 +244,7 @@ export function useIsOcrInstalled(): boolean {
 export const activityQuery = queryOptions({
   queryKey: ['activity'],
   queryFn: () => request<Activity>('GET', '/activity'),
-  refetchInterval: ({state}) => (state.data?.indexing.length || state.data?.conversion ? 500 : 3000),
+  refetchInterval: ({state}) => (state.data?.indexing.length || state.data?.conversion || state.data?.deletion ? 500 : 3000),
 });
 
 export interface RemoteLogEntry {

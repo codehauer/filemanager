@@ -9,6 +9,7 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Text} from '@astryxdesign/core/Text';
+import {ToggleButton, ToggleButtonGroup} from '@astryxdesign/core/ToggleButton';
 import {Trash2, X} from 'lucide-react';
 import {useMemo, useRef, useState} from 'react';
 
@@ -140,16 +141,28 @@ export function DuplicatesView({sources}: {sources: Source[]}) {
           subject={
             asking.files.length === 1
               ? `${asking.files[0]!.path} (${formatSize(asking.size)})`
-              : `${plural(asking.files.length, 'file')}, ${formatSize(asking.size)}`
+              : `${plural(asking.files.length, 'file')}, ${formatSize(asking.size)}${describeOrigin(asking.files, sources)}`
           }
           danger={asking.lostGroups.length ? describeLoss(asking.lostGroups, sources) : undefined}
           warning="This cannot be undone."
+          showsDeletion
           onClose={() => setAsking(undefined)}
           onConfirm={() => deleteFiles(asking)}
         />
       )}
     </>
   );
+}
+
+/** Tells how many of the files are in each source, if there are several. */
+function describeOrigin(files: IndexedFile[], sources: Source[]): string {
+  if (sources.length === 1) {
+    return '';
+  }
+  const counts = sources
+    .map(({id, name}) => ({name, count: files.filter(file => file.source_id === id).length}))
+    .filter(({count}) => count);
+  return ` (${counts.map(({name, count}) => `${formatCount(count)} from ${name}`).join(', ')})`;
 }
 
 function describeLoss(groups: DuplicateGroup[], sources: Source[]) {
@@ -167,6 +180,50 @@ function describeLoss(groups: DuplicateGroup[], sources: Source[]) {
 
 function countSelected(group: DuplicateGroup, selection: ReadonlySet<number>): number {
   return group.files.filter(file => selection.has(file.id)).length;
+}
+
+/** Whether exactly the copies outside of this source are selected, so that only its own ones would be left. */
+function keepsOnly(group: DuplicateGroup, sourceId: number, selection: ReadonlySet<number>): boolean {
+  return group.files.every(file => selection.has(file.id) === (file.source_id !== sourceId));
+}
+
+interface KeepChoiceProps {
+  label: string;
+  /** Goes before the names of the sources on the buttons. */
+  prefix: string;
+  groups: DuplicateGroup[];
+  sources: Source[];
+  selection: ReadonlySet<number>;
+  onSelect: (selection: ReadonlySet<number>) => void;
+}
+
+/** Chooses the source whose copies are kept, by selecting the ones in the other source. */
+function KeepChoice({label, prefix, groups, sources, selection, onSelect}: KeepChoiceProps) {
+  const kept = sources.find(source => groups.every(group => keepsOnly(group, source.id, selection)));
+
+  function keep(value: string | null) {
+    const changed = new Set(selection);
+    for (const file of groups.flatMap(group => group.files)) {
+      if (value === null || file.source_id === Number(value)) {
+        changed.delete(file.id);
+      } else {
+        changed.add(file.id);
+      }
+    }
+    onSelect(changed);
+  }
+
+  return (
+    <ToggleButtonGroup label={label} size="sm" value={kept ? String(kept.id) : null} onChange={keep}>
+      {sources.map(({id, name}) => (
+        <ToggleButton key={id} value={String(id)} label={`${prefix} ${name}`} tooltip={`Selects the copies that are not in ${name}`}>
+          <span className="keep-label">
+            {prefix} {name}
+          </span>
+        </ToggleButton>
+      ))}
+    </ToggleButtonGroup>
+  );
 }
 
 interface DuplicateListProps {
@@ -221,7 +278,17 @@ function DuplicateList({groups, sources, selection, onSelect, onDelete}: Duplica
             ? `${plural(selected.files.length, 'file')} selected, ${formatSize(selected.size)}`
             : 'Select files to delete several at once'}
         </Text>
-        <HStack gap={2} style={{marginInlineStart: 'auto'}}>
+        <HStack gap={2} wrap="wrap" vAlign="center" style={{marginInlineStart: 'auto'}}>
+          {sources.length > 1 && (
+            <KeepChoice
+              label="Copies to keep in all groups"
+              prefix="Keep all from"
+              groups={groups}
+              sources={sources}
+              selection={selection}
+              onSelect={onSelect}
+            />
+          )}
           <Button
             label="Clear selection"
             icon={<Icon icon={X} size="sm" />}
@@ -249,6 +316,18 @@ function DuplicateList({groups, sources, selection, onSelect, onDelete}: Duplica
                   <Text color="secondary">{formatSize(group.size_bytes)} each</Text>
                   <Text color="secondary">{formatSize(wastedBytes(group))} wasted</Text>
                   {countSelected(group, selection) === group.files.length && <Badge variant="error" label="All copies selected" />}
+                  {sources.length > 1 && (
+                    <div style={{marginInlineStart: 'auto'}}>
+                      <KeepChoice
+                        label={`Copies of ${group.files[0]!.name} to keep`}
+                        prefix="Keep"
+                        groups={[group]}
+                        sources={sources}
+                        selection={selection}
+                        onSelect={onSelect}
+                      />
+                    </div>
+                  )}
                 </div>
               );
             }

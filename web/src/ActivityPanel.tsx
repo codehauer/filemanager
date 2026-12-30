@@ -8,7 +8,7 @@ import {Square} from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
 
 import {activityQuery, request, type Activity, type Conversion} from './api';
-import {ConfirmDialog, useNotify, useRun} from './components';
+import {ConfirmDialog, DeletionProgress, useNotify, useRun} from './components';
 import {formatCount, formatDuration} from './format';
 
 /** Shows the messages of the server once, and loads everything again when background work has changed the index. */
@@ -82,6 +82,7 @@ export function ActivityPanel({activity}: {activity: Activity}) {
           formatValueLabel={() => `${formatCount(done)} / ${formatCount(total ?? 0)} files`}
         />
       ))}
+      {activity.deletion && <DeletionProgress deletion={activity.deletion} />}
       {activity.conversion && <ConversionProgress conversion={activity.conversion} />}
     </div>
   );

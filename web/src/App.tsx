@@ -22,7 +22,7 @@ export function App() {
   const {pathname} = useLocation();
   const [openDialog, setOpenDialog] = useState<'add' | 'settings'>();
   const [isConsoleOpen, setIsConsoleOpen] = useState(false);
-  const isBusy = activity && (activity.indexing.length > 0 || activity.conversion);
+  const isBusy = activity && (activity.indexing.length > 0 || activity.conversion || activity.deletion);
 
   const navigation = (
     <SideNav

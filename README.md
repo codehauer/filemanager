@@ -15,12 +15,12 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 - **PDF text**: text in PDF files is extracted with [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) while indexing and stored with the file.
 - **Full text search**: search the text of the PDFs and images in a source while typing, with highlighted matches.
 - **Duplicate detection**: files count as duplicates when they have the same size and SHA-256 hash.
-- **Cross source deduplication**: compare two sources to find files that exist in both, and delete the copies you do not need.
+- **Cross source deduplication**: compare two sources to find files that exist in both, and choose for each file, or for all at once, which source keeps its copy.
 - **Statistics**: see how many pictures, videos, PDFs, text documents and other file types a source has, and how much space they take.
 - **Development folder cleanup**: find folders like `.venv`, `node_modules` and `.git` in a source and delete them all at once.
 - **DVD conversion**: convert DVD rips (folders with a `VIDEO_TS` folder) to mp4 files and delete the originals.
 - **Phone notifications**: get a push notification through [ntfy](https://ntfy.sh) when indexing finishes.
-- **Bulk deletion**: select copies in several duplicate groups and delete them together. If every copy in a group is selected, you are warned and have to agree to it explicitly.
+- **Bulk deletion**: select copies in several duplicate groups and delete them together. If every copy in a group is selected, you are warned and have to agree to it explicitly. A progress bar shows how many files are done.
 - **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed. A bar compares the size now with the size without duplicates.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
 
@@ -85,7 +85,7 @@ These steps are for the terminal app. In the web app, all actions are buttons: c
 2. Select the source in the table and press `i` to index it. The progress appears at the bottom of the screen.
 3. Press `d` to open the duplicates of the selected source.
 4. In the duplicates view, move to a file and press `x` (or `Del`) to delete it. Confirm with `y`. To delete several files at once, select them with `Space` first. If you select all copies in a group, you have to check a box in the dialog before you can confirm, because no copy would be left.
-5. Press `c` to compare the selected source with another one. Both have to be indexed. Files that exist in both are listed with the name of their source and can be deleted the same way.
+5. Press `c` to compare the selected source with another one. Both have to be indexed. Files that exist in both are listed with the name of their source and can be deleted the same way. To keep only the copies of one source, press `1` or `2` on a group, which selects the copies in the other source. Press `a` to do the same in all groups, change single groups if needed, and press `x` to delete the selected copies. In the web app, use the *Keep* buttons.
 6. Press `s` to search the text of the files in the selected source. Press `Enter` on a result to show it in your file manager.
 7. Press `t` to see how many files of each type the selected source has.
 8. Press `f` to find the development folders in the selected source. All of them are selected at first; deselect the ones to keep, then press `x` to delete the rest.
@@ -155,6 +155,8 @@ These are for the terminal app.
 | Key | Action |
 | --- | --- |
 | `Space` / `Enter` / click | Select or deselect the file |
+| `1` / `2` | Only when comparing: keep the copies of the first or second source in this group, by selecting the others. Press again to undo |
+| `a` | Only when comparing: keep the same source in all groups as in this one |
 | `c` | Clear the selection |
 | `x` / `Del` | Delete the selected files, or the file under the cursor if none are selected |
 | `Esc` | Back to the sources |
@@ -229,7 +231,7 @@ These are for the terminal app.
 - Trash folders of drives, like `.Trash-1000`, are left out when indexing and when searching for DVDs. Files from them that are already in the index are removed the next time the source is indexed.
 - Re-indexing a source adds files whose path is not in the index yet and removes files that no longer exist on disk. Moved or renamed files are removed under their old path and added under the new one. Files whose content was changed outside the app are not noticed.
 - If the source folder itself is missing, for example because a drive is not connected, indexing fails and the index is kept.
-- The duplicates view (`d`) searches **within one source**, comparing (`c`) searches **across two sources**. Comparing lists only files that exist in both, with all of their copies. Sources whose folders overlap cannot be compared, because they share the same files on disk. For the same reason, two remote sources on one server can only be compared if they use the same login, and a Storage Box cannot be compared with its sub-accounts.
+- The duplicates view (`d`) searches **within one source**, comparing (`c`) searches **across two sources**. Comparing lists only files that exist in both, with all of their copies. Sources whose folders overlap cannot be compared, because they share the same files on disk. After keeping one source in every group and deleting the rest, the two sources have no indexed content in common. Each can still have duplicates within itself, which the duplicates view shows. For the same reason, two remote sources on one server can only be compared if they use the same login, and a Storage Box cannot be compared with its sub-accounts.
 - If you have also mounted a remote drive as a folder, a file in it could be the same one as on the remote source. Files on mounted network drives therefore do not count as copies of remote files when deleting.
 - A Nextcloud can include other drives, like a Storage Box, and shares from other servers. Files in them do not count as copies of files outside of this Nextcloud when deleting, because they could be the same ones. The same applies to local files in a folder that the Nextcloud app synchronizes.
 - Files that are deleted from a Nextcloud usually go to its trash bin, where they can be restored but still take up space.

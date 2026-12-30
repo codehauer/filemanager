@@ -13,9 +13,10 @@ import {Text} from '@astryxdesign/core/Text';
 import {useToast} from '@astryxdesign/core/Toast';
 import {VStack} from '@astryxdesign/core/VStack';
 import {RotateCw, Trash2, X, type LucideIcon} from 'lucide-react';
-import {useCallback, useEffect, useState, type ReactNode} from 'react';
+import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 
-import {request} from './api';
+import {activityQuery, request, type Deletion} from './api';
+import {formatCount} from './format';
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -106,6 +107,34 @@ export function LoadError({title, error, onRetry}: {title: string; error: unknow
   );
 }
 
+/** Shows how many files are deleted already. Without a deletion, it only shows that something is going on. */
+export function DeletionProgress({deletion}: {deletion: Deletion | null | undefined}) {
+  // A single file or folder has no progress of its own.
+  const isCounted = !!deletion && deletion.total > 1;
+  return (
+    <VStack gap={1}>
+      <ProgressBar
+        label="Deleting…"
+        value={isCounted ? deletion.done : 1}
+        max={isCounted ? deletion.total : 1}
+        isIndeterminate={!isCounted}
+        hasValueLabel={isCounted}
+        formatValueLabel={(value, max) => `${formatCount(value)} / ${formatCount(max)}`}
+      />
+      <Text type="supporting" maxLines={1} wordBreak="break-all">
+        {deletion?.current_name || '\u00a0'}
+      </Text>
+    </VStack>
+  );
+}
+
+/** Follows the deletion that is running on the server. */
+function RunningDeletion() {
+  // Asks more often than the rest of the app, which may not have noticed yet that something is being deleted.
+  const {data} = useQuery({...activityQuery, refetchInterval: 300});
+  return <DeletionProgress deletion={data?.deletion} />;
+}
+
 interface ConfirmDialogProps {
   title: string;
   message: string;
@@ -115,6 +144,8 @@ interface ConfirmDialogProps {
   actionIcon?: LucideIcon;
   /** A danger that has to be agreed to by checking a box, before the action can be confirmed. */
   danger?: {title: string; text: string; consent: string};
+  /** Whether to show the progress of deleting files after confirming. It continues if the dialog is closed. */
+  showsDeletion?: boolean;
   onClose: () => void;
   onConfirm: () => Promise<unknown>;
 }
@@ -128,10 +159,20 @@ export function ConfirmDialog({
   actionLabel = 'Delete',
   actionIcon = Trash2,
   danger,
+  showsDeletion = false,
   onClose,
   onConfirm,
 }: ConfirmDialogProps) {
   const [hasAgreed, setHasAgreed] = useState(false);
+  const [isRunning, setIsRunning] = useState(false);
+  const isDeleting = showsDeletion && isRunning;
+  const isOpen = useRef(true);
+  useEffect(() => {
+    isOpen.current = true;
+    return () => {
+      isOpen.current = false;
+    };
+  }, []);
   return (
     <Dialog isOpen onOpenChange={onClose} width={520} purpose="form">
       <Layout
@@ -150,22 +191,38 @@ export function ConfirmDialog({
               <Text color="secondary" className="wrap">
                 {warning}
               </Text>
-              {danger && <CheckboxInput label={danger.consent} value={hasAgreed} onChange={setHasAgreed} />}
+              {danger && (
+                <CheckboxInput label={danger.consent} value={hasAgreed} isDisabled={isRunning} onChange={setHasAgreed} />
+              )}
+              {isDeleting && <RunningDeletion />}
             </VStack>
           </LayoutContent>
         }
         footer={
           <LayoutFooter>
             <HStack gap={2} hAlign="end">
-              <Button label="Cancel" icon={<Icon icon={X} size="sm" />} onClick={onClose} />
+              <Button
+                label={isDeleting ? 'Continue in background' : 'Cancel'}
+                icon={isDeleting ? undefined : <Icon icon={X} size="sm" />}
+                onClick={onClose}
+              />
               <Button
                 label={actionLabel}
                 variant="destructive"
                 isDisabled={danger && !hasAgreed}
                 icon={<Icon icon={actionIcon} size="sm" />}
+                // Not in the action, because React only shows changes made there once it is done.
+                onClick={() => setIsRunning(true)}
                 clickAction={async () => {
-                  await onConfirm();
-                  onClose();
+                  try {
+                    await onConfirm();
+                  } finally {
+                    setIsRunning(false);
+                  }
+                  // If it was closed in the meantime, another dialog could be open by now.
+                  if (isOpen.current) {
+                    onClose();
+                  }
                 }}
               />
             </HStack>

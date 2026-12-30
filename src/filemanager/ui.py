@@ -15,6 +15,7 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.markup import escape
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList, ProgressBar, RadioButton, RadioSet, SelectionList, Static, Tree
@@ -674,6 +675,25 @@ class DuplicatesScreen(Screen[None]):
         text-align: center;
     }
 
+    #deletion {
+        height: 1;
+        margin: 1 3 0 3;
+        align-horizontal: center;
+        display: none;
+    }
+
+    #deletion Label {
+        margin-right: 2;
+    }
+
+    DuplicatesScreen.-deleting #deletion {
+        display: block;
+    }
+
+    DuplicatesScreen.-deleting #savings {
+        display: none;
+    }
+
     #duplicates-panel {
         height: 1fr;
         margin: 1 2;
@@ -693,6 +713,9 @@ class DuplicatesScreen(Screen[None]):
         Binding("escape", "back", "Back"),
         # The tree would use space to fold groups, so this has to come first.
         Binding("space", "toggle_file", "Select", priority=True),
+        Binding("1", "keep_source(0)", "Keep 1st source"),
+        Binding("2", "keep_source(1)", "Keep 2nd source"),
+        Binding("a", "keep_same_everywhere", "Same for all groups"),
         Binding("c", "clear_selection", "Clear selection"),
         Binding("delete,x", "delete_files", "Delete"),
     ]
@@ -721,6 +744,10 @@ class DuplicatesScreen(Screen[None]):
             yield StatCard("Duplicate files", id="stat-files")
             yield StatCard("Could be freed", id="stat-wasted")
         yield Static(id="savings")
+        # Takes the place of the savings while files are being deleted.
+        with Horizontal(id="deletion"):
+            yield Label(id="deletion-count")
+            yield ProgressBar(total=None, id="deletion-progress")
 
         with Container(id="duplicates-panel") as panel:
             panel.border_title = f"⧉ Duplicates {self._scope}"
@@ -830,10 +857,14 @@ class DuplicatesScreen(Screen[None]):
 
     def _panel_hint(self) -> str:
         files = [file for group in self._groups for file in group if file.id in self._selected]
+        keep = ""
+        if len(self._sources) > 1:
+            names = [f"{number} keep {escape(source.name)}" for number, source in enumerate(self._sources.values(), 1)]
+            keep = " · ".join([*names, "a same for all"]) + " · "
         if not files:
-            return "biggest savings first · space select · x delete file"
+            return f"{keep or 'biggest savings first · '}space select · x delete file"
         size = format_size(sum(file.size_bytes for file in files))
-        return f"{plural(len(files), 'file')} selected, {size} · c clear · x delete selected"
+        return f"{plural(len(files), 'file')} selected, {size} · {keep}c clear · x delete selected"
 
     def _update_hint(self) -> None:
         self.query_one("#duplicates-panel", Container).border_subtitle = self._panel_hint()
@@ -864,6 +895,62 @@ class DuplicatesScreen(Screen[None]):
             node.parent.set_label(self._group_label(group))
         self._update_hint()
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in ("keep_source", "keep_same_everywhere"):
+            return len(self._sources) > 1
+        return super().check_action(action, parameters)
+
+    def _current_group_node(self) -> TreeNode[File | None] | None:
+        """Returns the group under the cursor, or the one of the file under it."""
+        node = self._tree().cursor_node
+        return node if node is None or node.data is None else node.parent
+
+    def _keep_only(self, group: list[File], source_id: int | None) -> None:
+        """Selects exactly the copies outside of this source, so that only its own ones would be left."""
+        for file in group:
+            if file.source_id == source_id:
+                self._selected.discard(file.id)
+            else:
+                self._selected.add(file.id)
+
+    def action_keep_source(self, index: int) -> None:
+        """Keeps the copies of one source in the current group. Doing it again deselects the others."""
+        node = self._current_group_node()
+        if node is None or self._deleting:
+            return
+        source_id = list(self._sources)[index]
+        group = [child.data for child in node.children if child.data is not None]
+        if self._find_kept_source(group) == source_id:
+            self._selected -= {file.id for file in group}
+        else:
+            self._keep_only(group, source_id)
+        for child in node.children:
+            if child.data is not None:
+                child.set_label(self._file_label(child.data))
+        node.set_label(self._group_label(group))
+        self._update_hint()
+
+    def _find_kept_source(self, group: list[File]) -> int | None:
+        """Returns the id of the source whose copies are the only ones that are not selected, if there is one."""
+        for source_id in self._sources:
+            if all((file.id in self._selected) == (file.source_id != source_id) for file in group):
+                return source_id
+        return None
+
+    def action_keep_same_everywhere(self) -> None:
+        """Keeps the copies of the same source in all groups as in the current one."""
+        node = self._current_group_node()
+        if node is None or self._deleting:
+            return
+        source_id = self._find_kept_source([child.data for child in node.children if child.data is not None])
+        if source_id is None:
+            self.notify("Press 1 or 2 first to choose which source to keep in this group.", severity="warning")
+            return
+        for group in self._groups:
+            self._keep_only(group, source_id)
+        self._rebuild()
+        self.notify(f"Keeping the copies in {self._sources[source_id].name} in all groups. Press x to delete the others.", markup=False)
+
     def action_clear_selection(self) -> None:
         if self._selected and not self._deleting:
             self._selected.clear()
@@ -890,6 +977,9 @@ class DuplicatesScreen(Screen[None]):
         def on_answer(confirmed: bool | None) -> None:
             if confirmed:
                 self._deleting = True
+                self.query_one("#deletion-progress", ProgressBar).update(total=len(files), progress=0)
+                self._show_progress(0, len(files))
+                self.add_class("-deleting")
                 self._delete_files(files, approved_ids)
 
         self.app.push_screen(self._confirmation(files, lost_groups), on_answer)  # pyright: ignore[reportUnknownMemberType]
@@ -903,6 +993,11 @@ class DuplicatesScreen(Screen[None]):
                 warning="This cannot be undone.",
             )
 
+        subject = f"{plural(len(files), 'file')}, {format_size(sum(file.size_bytes for file in files))}"
+        if len(self._sources) > 1:
+            counts = Counter(file.source_id for file in files)
+            origins = [f"{counts[id]:,} from {source.name}" for id, source in self._sources.items() if id is not None and counts[id]]
+            subject += f" ({', '.join(origins)})"
         danger = consent = ""
         if lost_groups:
             names = [f"• {Path(group[0].path).name} ({len(group)} copies)" for group in lost_groups[:self.MAX_LISTED_FILES]]
@@ -915,7 +1010,7 @@ class DuplicatesScreen(Screen[None]):
         return ConfirmDeleteScreen(
             title="Delete selected files",
             message="These files will be deleted from disk and from the index:",
-            subject=f"{plural(len(files), 'file')}, {format_size(sum(file.size_bytes for file in files))}",
+            subject=subject,
             warning="This cannot be undone.",
             danger=danger,
             consent=consent,
@@ -942,10 +1037,13 @@ class DuplicatesScreen(Screen[None]):
         self.app.call_from_thread(self._files_deleted, result)  # pyright: ignore[reportUnknownMemberType]
 
     def _show_progress(self, done: int, total: int) -> None:
-        self.query_one("#duplicates-panel", Container).border_subtitle = f"deleting file {done + 1:,} of {total:,}…"
+        self.query_one("#deletion-count", Label).update(f"Deleting file {done + 1:,} of {total:,}")
+        self.query_one("#deletion-progress", ProgressBar).update(progress=done)
+        self.query_one("#duplicates-panel", Container).border_subtitle = "deleting files…"
 
     def _files_deleted(self, result: DeletionResult) -> None:
         self._deleting = False
+        self.remove_class("-deleting")
         deleted_ids = {file.id for file in result.deleted}
         self._groups = [[file for file in group if file.id not in deleted_ids] for group in self._groups]
         self._rebuild()

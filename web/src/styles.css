@@ -110,6 +110,15 @@
   border-bottom: 1px solid var(--color-border);
 }
 
+/* Keeps long names of sources from pushing everything else out of the row. */
+.keep-label {
+  display: block;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .grow {
   flex: 1;
   min-width: 0;
