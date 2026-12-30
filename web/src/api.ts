@@ -103,6 +103,27 @@ export interface SearchResults {
   results: {file: IndexedFile; size_bytes: number; snippet: {text: string; is_match: boolean}[]}[];
 }
 
+/** Something in a folder that is browsed. Links are not followed. */
+export interface FolderItem {
+  name: string;
+  kind: 'folder' | 'file' | 'link' | 'other';
+  /** Has no meaning for folders. */
+  size_bytes: number;
+  /** Seconds since 1970, or 0 if unknown. */
+  modified: number;
+}
+
+export interface FolderItems {
+  items: FolderItem[];
+  /** How many were left out because of their names. */
+  unreadable_count: number;
+}
+
+export interface DeletedItems {
+  deleted: string[];
+  failed: {name: string; reason: string}[];
+}
+
 export interface DevFolder {
   path: string;
   name: string;

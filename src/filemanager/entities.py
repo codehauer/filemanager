@@ -76,6 +76,32 @@ class DevFolder:
     file_count: int
     size_bytes: int
 
+ItemKind = Literal["folder", "file", "link", "other"]
+"""What something in a folder is. Symbolic links are not followed, and others are for example sockets."""
+
+@dataclass
+class FolderItem:
+    """Something directly in a folder that is browsed."""
+    name: str
+    kind: ItemKind
+    size_bytes: int
+    """Has no meaning for folders."""
+    modified: float
+    """Seconds since 1970."""
+
+@dataclass
+class FolderContent:
+    items: list[FolderItem]
+    unreadable_count: int = 0
+    """How many files and folders were left out, because their names are not valid UTF-8."""
+
+@dataclass
+class ItemDeletionResult:
+    """What happened to files and folders that should be deleted, each given by its name."""
+    deleted: list[str] = field(default_factory=list[str])
+    failed: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    """The ones that were not deleted, or only partly, each with the reason."""
+
 @dataclass
 class DvdTitle:
     """One video on a DVD, like the film, an episode or a trailer."""

@@ -6,6 +6,7 @@ import {ComparePage} from './pages/ComparePage';
 import {DevFoldersPage} from './pages/DevFoldersPage';
 import {DuplicatesPage} from './pages/DuplicatesPage';
 import {DvdsPage} from './pages/DvdsPage';
+import {FilesPage} from './pages/FilesPage';
 import {SearchPage} from './pages/SearchPage';
 import {SourcePage} from './pages/SourcePage';
 import {SourcesPage} from './pages/SourcesPage';
@@ -24,6 +25,14 @@ const routeTree = rootRoute.addChildren([
   sourcesRoute,
   sourceRoute.addChildren([
     createRoute({getParentRoute: () => sourceRoute, path: '/', component: StatisticsPage}),
+    createRoute({
+      getParentRoute: () => sourceRoute,
+      path: 'files',
+      component: FilesPage,
+      // The folder is part of the address, so that the back button of the browser works.
+      validateSearch: (search: Record<string, unknown>): {folder?: string} =>
+        typeof search.folder === 'string' && search.folder ? {folder: search.folder} : {},
+    }),
     createRoute({getParentRoute: () => sourceRoute, path: 'duplicates', component: DuplicatesPage}),
     createRoute({
       getParentRoute: () => sourceRoute,

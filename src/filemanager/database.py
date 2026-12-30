@@ -162,23 +162,30 @@ def get_file_paths(connection: Connection, source_id: int) -> set[str]:
     rows: list[tuple[str]] = cursor.fetchall()
     return {path for (path,) in rows}
 
-def get_files_in_folder(connection: Connection, folder: str, remote: RemoteLogin | None = None) -> list[tuple[int, str]]:
-    """
-    Returns the source id and path of all indexed files below a folder, in every source on the same computer.
+# The sources on the same computer. Paths on a server can look just like the ones on this computer, so they must not be mixed up.
+_SOURCES_OF_LOGIN = "SELECT id FROM sources WHERE host IS ? AND port IS ? AND username IS ? AND protocol = ?"
 
-    Paths on a server can look just like the ones on this computer, so they must not be mixed up.
-    """
+def _login_values(remote: RemoteLogin | None) -> tuple[str | None, int | None, str | None, str]:
+    # The protocol of sources on this computer has no meaning, but is always the default.
+    return (None, None, None, "ssh") if remote is None else (remote.host, remote.port, remote.username, remote.protocol)
+
+def delete_path_from_index(connection: Connection, path: str, remote: RemoteLogin | None = None) -> None:
+    """Removes a file from the index of every source on the same computer. Does not commit."""
+    connection.execute(
+        f"DELETE FROM files WHERE source_id IN ({_SOURCES_OF_LOGIN}) AND path = ?", (*_login_values(remote), path)
+    )
+
+def get_files_in_folder(connection: Connection, folder: str, remote: RemoteLogin | None = None) -> list[tuple[int, str]]:
+    """Returns the source id and path of all indexed files below a folder, in every source on the same computer."""
     # "0" is the character after "/", so this range holds exactly the paths that start with "folder/".
     # Unlike LIKE it can use the index, for which the source ids have to be listed as well.
-    # The protocol of sources on this computer has no meaning, but is always the default.
-    login = (None, None, None, "ssh") if remote is None else (remote.host, remote.port, remote.username, remote.protocol)
     return connection.execute(
-        """
+        f"""
         SELECT source_id, path FROM files
-        WHERE source_id IN (SELECT id FROM sources WHERE host IS ? AND port IS ? AND username IS ? AND protocol = ?)
+        WHERE source_id IN ({_SOURCES_OF_LOGIN})
           AND path >= ? AND path < ?
         """,
-        (*login, f"{folder}/", f"{folder}0"),
+        (*_login_values(remote), f"{folder}/", f"{folder}0"),
     ).fetchall()
 
 def get_files_with_duplicates(connection: Connection, source_id: int) -> list[File]:

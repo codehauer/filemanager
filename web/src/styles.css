@@ -64,6 +64,29 @@
   box-sizing: border-box;
 }
 
+/* As wide as two buttons, so that the columns stay aligned in rows with only one. */
+.row-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex: none;
+  min-width: 64px;
+}
+
+.folder-name {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
 .row.is-selectable {
   cursor: pointer;
 }

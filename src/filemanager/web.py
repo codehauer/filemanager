@@ -7,24 +7,27 @@ import os
 from pathlib import Path
 from sqlite3 import Connection, Error as DatabaseError, connect
 from typing import Annotated, Literal
+from urllib.parse import quote
 import webbrowser
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import uvicorn
 
+from filemanager.browser import delete_items, list_items, open_download, show_item
 from filemanager.database import (
     add_source, create_tables, delete_source, get_default_database_path, get_file, get_ntfy_settings,
     get_source_totals, get_sources, get_totals_by_source, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr,
 )
 from filemanager.dvd import is_handbrake_installed
-from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, NtfySettings, RemoteLogin, RemoteProtocol, Source
+from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, ItemKind, NtfySettings, RemoteLogin, RemoteProtocol, Source
 from filemanager.jobs import ConflictError, Jobs, Message, split_path
 from filemanager.notifications import is_valid_server_url, is_valid_topic
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
-from filemanager.remote import UnknownHostKeyError, check_remote_folder, clean_host, forget_unused_password
+from filemanager.remote import RemoteDrives, UnknownHostKeyError, check_remote_folder, clean_host, forget_unused_password
+from filemanager.remotedrive import RemoteError
 from filemanager.remotelog import remote_log
 from filemanager.tasks import (
     delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_file as show_file_of_source, sources_overlap,
@@ -167,6 +170,36 @@ class SearchResults(BaseModel):
     is_searchable: bool
     is_limited: bool
     results: list[SearchResultData]
+
+class ItemData(BaseModel):
+    name: str
+    kind: ItemKind
+    size_bytes: int
+    modified: float
+
+class FolderItems(BaseModel):
+    items: list[ItemData]
+    unreadable_count: int
+
+class ChosenItem(BaseModel):
+    name: str = Field(min_length=1)
+    is_folder: bool
+
+class ItemLocation(BaseModel):
+    folder: str
+    name: str = Field(min_length=1)
+
+class ItemSelection(BaseModel):
+    folder: str
+    items: list[ChosenItem] = Field(min_length=1)
+
+class FailedItem(BaseModel):
+    name: str
+    reason: str
+
+class DeletedItems(BaseModel):
+    deleted: list[str]
+    failed: list[FailedItem]
 
 class DevFolderData(BaseModel):
     path: str
@@ -318,13 +351,13 @@ def list_sources(connection: ConnectionDependency) -> list[SourceData]:
     return [to_source_data(source, totals.get(source.id or 0, (0, 0))) for source in get_sources(connection)]
 
 @api.post("/sources", status_code=201)
-def create_source(data: NewSource, connection: ConnectionDependency) -> SourceData:
+def create_source(data: NewSource, connection: ConnectionDependency, jobs: JobsDependency) -> SourceData:
     name = data.name.strip()
     raw_path = data.path.strip()
     if not name:
         raise HTTPException(422, "Please enter a name.")
     if data.remote is not None:
-        source = create_remote_source(name, raw_path, data.ocr_enabled, data.remote)
+        source = create_remote_source(name, raw_path, data.ocr_enabled, data.remote, jobs)
         return to_source_data(add_source(connection, source), (0, 0))
     if not raw_path:
         raise HTTPException(422, "Please choose a folder.")
@@ -335,7 +368,7 @@ def create_source(data: NewSource, connection: ConnectionDependency) -> SourceDa
     source = add_source(connection, Source(id=None, name=name, path=str(path), ocr_enabled=ocr_enabled))
     return to_source_data(source, (0, 0))
 
-def create_remote_source(name: str, path: str, reads_text: bool, remote: NewRemote) -> Source:
+def create_remote_source(name: str, path: str, reads_text: bool, remote: NewRemote, jobs: Jobs) -> Source:
     try:
         host = clean_host(remote.protocol, remote.host)
     except OSError as error:
@@ -347,6 +380,7 @@ def create_remote_source(name: str, path: str, reads_text: bool, remote: NewRemo
         raise HTTPException(422, "Please enter an app password.")
     login = RemoteLogin(host, remote.port, username, uses_password=bool(remote.password), protocol=remote.protocol)
     folder = check_remote_folder(login, path, remote.password or None, remote.trusted_fingerprint)
+    jobs.close_browsing_drives()  # They could still use an old password.
     return Source(id=None, name=name, path=folder, ocr_enabled=reads_text, remote=login)
 
 @api.delete("/sources/{source_id}", status_code=204)
@@ -356,6 +390,8 @@ def remove_source(source_id: int, connection: ConnectionDependency, jobs: JobsDe
         jobs.check_not_indexing(source)
         delete_source(connection, source)
         forget_unused_password(source, get_sources(connection))
+    if source.remote is not None:
+        jobs.close_browsing_drives()
 
 @api.put("/sources/{source_id}/ocr", status_code=204)
 def change_ocr(source_id: int, data: OcrSetting, connection: ConnectionDependency, jobs: JobsDependency) -> None:
@@ -479,6 +515,52 @@ def show_file(file_id: int, connection: ConnectionDependency) -> None:
     if file is None:
         raise HTTPException(404, "This file is not in the index anymore.")
     show_file_of_source(file, find_source(connection, file.source_id))
+
+# Browsing
+
+@api.get("/sources/{source_id}/files")
+def list_folder_items(source_id: int, connection: ConnectionDependency, jobs: JobsDependency, folder: str = "") -> FolderItems:
+    """Lists what is in a folder right now. The folder is relative to the source."""
+    source = find_source(connection, source_id)
+    try:
+        content = list_items(source, folder, jobs.get_browsing_drive(source))
+    except RemoteError:
+        jobs.close_browsing_drives()
+        raise
+    return FolderItems(
+        items=[ItemData(name=i.name, kind=i.kind, size_bytes=i.size_bytes, modified=i.modified) for i in content.items],
+        unreadable_count=content.unreadable_count,
+    )
+
+@api.post("/sources/{source_id}/files/show", status_code=204)
+def show_folder_item(source_id: int, data: ItemLocation, connection: ConnectionDependency) -> None:
+    show_item(find_source(connection, source_id), data.folder, data.name)
+
+@api.get("/sources/{source_id}/files/download")
+def download_folder_item(
+    source_id: int, connection: ConnectionDependency, name: Annotated[str, Query(min_length=1)], folder: str = "",
+) -> StreamingResponse:
+    """Passes on a file from a server to the browser, without saving it here."""
+    size, parts = open_download(find_source(connection, source_id), folder, name)
+    headers = {"Content-Length": str(size), "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}"}
+    return StreamingResponse(parts, media_type="application/octet-stream", headers=headers)
+
+@api.post("/sources/{source_id}/files/delete")
+def delete_folder_items(
+    source_id: int, data: ItemSelection, connection: ConnectionDependency, jobs: JobsDependency
+) -> DeletedItems:
+    """Deletes files and folders from disk, and from the index of all sources."""
+    # The lock keeps indexing and other deletions from starting until this is done.
+    with jobs.lock:
+        source = find_source(connection, source_id)
+        jobs.check_not_deleting_folders()
+        jobs.check_no_overlapping_indexing(source)
+        jobs.check_not_converting(source)
+        items = {item.name: item.is_folder for item in data.items}
+        # Not the connection for browsing, which could be closed in the middle of it.
+        with RemoteDrives() as drives:
+            result = delete_items(connection, source, data.folder, items, None if source.remote is None else drives.get(source.remote))
+    return DeletedItems(deleted=result.deleted, failed=[FailedItem(name=name, reason=reason) for name, reason in result.failed])
 
 # Development folders
 

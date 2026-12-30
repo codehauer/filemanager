@@ -33,6 +33,11 @@ export function formatDuration(seconds: number): string {
   return minutes ? `${minutes}m ${rest}s` : `${rest}s`;
 }
 
+/** Formats seconds since 1970 like 2026-12-30 18:05, in local time. */
+export function formatDate(seconds: number): string {
+  return new Date(seconds * 1000).toLocaleString('sv-SE', {dateStyle: 'short', timeStyle: 'short'});
+}
+
 export function formatShare(share: number): string {
   return share > 0 && share < 0.01 ? '<1%' : `${Math.round(share * 100)}%`;
 }

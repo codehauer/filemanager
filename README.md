@@ -8,6 +8,7 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 
 - **Two interfaces**: a terminal app for the keyboard and a web app for the mouse, with the same features and the same index.
 - **Sources**: register any folder under a name. Type the path or pick it in a folder browser.
+- **File browser**: go through all files and folders of a source, whether they are indexed or not, and delete the ones you do not need. View files in the file manager of your system, or download them from remote drives.
 - **Remote drives**: add a folder on a [Hetzner Storage Box](https://www.hetzner.com/storage/storage-box/) or another SSH server, or on a [Hetzner Storage Share](https://www.hetzner.com/storage/storage-share/) or another Nextcloud as a source. The server hashes the files itself, so they are not downloaded.
 - **Background indexing**: files are hashed in a background thread with a live progress bar, so the UI keeps responding. Several sources can be indexed at once.
 - **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file. Optional, and can be turned off per source.
@@ -90,6 +91,8 @@ These steps are for the terminal app. In the web app, all actions are buttons: c
 8. Press `f` to find the development folders in the selected source. All of them are selected at first; deselect the ones to keep, then press `x` to delete the rest.
 9. Press `v` to find the DVDs in the selected source. Deselect the ones to keep as they are, then press `c` to convert the rest. The progress appears at the bottom of the main screen. Press `v` again to stop.
 
+10. Press `b` to browse the files and folders in the selected source. Press `Enter` to open a folder and `Backspace` to go up. Press `x` to delete what is under the cursor, or select several with `Space` first.
+
 ### Remote drives
 
 A source can also be a folder on another computer that is reachable over SSH, or in a Nextcloud. An SSH server needs SFTP and the `sha256sum` command.
@@ -135,6 +138,7 @@ These are for the terminal app.
 | `i` | Index or re-index the selected source |
 | `d` | Show duplicates in the selected source |
 | `c` | Compare the selected source with another one |
+| `b` | Browse and delete the files and folders in the selected source |
 | `t` | Show the file types in the selected source |
 | `s` / `/` | Search the text of the files in the selected source |
 | `f` | Find and delete development folders in the selected source |
@@ -160,6 +164,20 @@ These are for the terminal app.
 | Key | Action |
 | --- | --- |
 | `Esc` / `t` | Back to the sources |
+
+**Files**
+
+| Key | Action |
+| --- | --- |
+| `Enter` / click | Open the folder, or select or deselect the file |
+| `Backspace` / `←` | Go up to the folder above |
+| `Space` | Select or deselect the file or folder |
+| `a` | Select or deselect everything in the folder |
+| `v` | Show the file in the file manager of your system. Only for sources on this computer |
+| `d` | Download the file to `~/Downloads`. Only for remote sources |
+| `r` | Load the folder again |
+| `x` / `Del` | Delete the selected files and folders, or the one under the cursor if none are selected |
+| `Esc` | Back to the sources |
 
 **Development folders**
 
@@ -218,6 +236,9 @@ These are for the terminal app.
 - Before a duplicate is deleted, it is compared with the other copies on disk. If one of them is on a remote drive, both are hashed again instead. If no identical copy is left, for example because the index is outdated, the file is kept. This also applies to bulk deletion, except for groups in which you selected all copies and agreed to delete them.
 - Resetting a source removes all of its files from the index, but keeps the source and its settings. Indexing it again then picks up changed files and extracts all text from scratch.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
+- The file browser shows what is on disk right now, including hidden files and trash folders, so the source does not have to be indexed. Symbolic links are shown but not followed, and deleting one keeps what it points to. Folders are deleted with everything in them, and their files are removed from the index of all sources. It does not check whether deleted files have another copy.
+- Files on remote sources can be downloaded from the file browser. The web app passes them on to your browser. The terminal app saves them in `~/Downloads`, continues in the background when you leave the file browser, and never overwrites existing files. Downloads that are not finished when it is quit are removed.
+- The file browser refuses to delete the index and the environment filemanager itself runs in. Nothing can be deleted while the folder is being indexed or its DVDs are being converted.
 - Development folders are searched on disk, so the source does not have to be indexed. These are found:
   - by name: `.git`, `.venv`, `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`, `.next`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.turbo`
   - only if they belong to a project: `venv` and `env` with a `pyvenv.cfg`, `target` next to a `Cargo.toml` or `pom.xml`, `.gradle` next to a Gradle build file, `packages` (Visual Studio / C#) if every folder in it is a NuGet package with its `.nupkg` file
@@ -249,6 +270,7 @@ src/filemanager/
 ├── crawler.py        # Walks a source, hashes its files and reads text from images and PDFs
 ├── remote.py         # Lists, hashes and deletes files on SSH servers
 ├── remotelog.py      # Remembers what was run on servers, for the SSH console
+├── browser.py       # Lists and deletes the files and folders of a source
 ├── devfolders.py     # Finds and deletes development folders like node_modules
 ├── dvd.py            # Finds DVD folders and converts them to mp4 with HandBrake
 ├── ocr.py            # Reads text from images with PaddleOCR

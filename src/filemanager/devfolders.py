@@ -3,12 +3,11 @@ from dataclasses import dataclass
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
-import shutil
 from sqlite3 import Connection
 import sys
 from threading import Event
 
-from filemanager.crawler import remove_missing_files
+from filemanager.browser import delete_folder
 from filemanager.entities import DevFolder, Source
 from filemanager.remote import RemoteDrives, open_drive
 from filemanager.remotedrive import RemoteDrive, RemoteEntry, RemoteError
@@ -177,28 +176,10 @@ def delete_dev_folder(connection: Connection, source: Source, folder: DevFolder,
 
     Raises an OSError if it could not be deleted completely. The files that are gone are removed from the index even then.
     """
-    if source.remote is not None:
-        _delete_remote_dev_folder(connection, source, folder, drives)
-        return
-    try:
-        shutil.rmtree(folder.path)
-    finally:
-        remove_missing_files(connection, folder.path)
-
-def _delete_remote_dev_folder(connection: Connection, source: Source, folder: DevFolder, drives: RemoteDrives) -> None:
-    assert source.remote is not None
-    drive = drives.get(source.remote)
-    check_remote_dev_folder(drive, source, folder.path)
-    try:
-        drive.remove_folder(folder.path)
-    finally:
-        # Also raises if the connection is lost. Then the index stays as it is, until the source is indexed again.
-        try:
-            drive.get_entry(folder.path)
-        except FileNotFoundError:
-            remove_missing_files(connection, folder.path, source.remote, lambda _: True)
-        else:
-            remove_missing_files(connection, folder.path, source.remote, drive.is_missing)
+    drive = None if source.remote is None else drives.get(source.remote)
+    if drive is not None:
+        check_remote_dev_folder(drive, source, folder.path)
+    delete_folder(connection, folder.path, source.remote, drive)
 
 def check_remote_dev_folder(drive: RemoteDrive, source: Source, path: str) -> None:
     """Raises an OSError if a folder is not, or no longer, a development folder in the source."""

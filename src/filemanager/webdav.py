@@ -434,6 +434,9 @@ class WebDavDrive(RemoteDrive):
             for chunk in self._read_file(path):
                 file.write(chunk)
 
+    def read_file(self, path: str) -> Iterator[bytes]:
+        yield from self._read_file(path)
+
     def remove_file(self, path: str) -> None:
         # Nextcloud would also delete a folder with everything in it.
         if not self.get_entry(path).is_file:

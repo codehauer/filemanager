@@ -24,16 +24,18 @@ from textual.widgets.tree import TreeNode
 from textual.worker import Worker, get_current_worker  # pyright: ignore[reportUnknownVariableType]
 from textual_fspicker import SelectDirectory
 
+from filemanager.browser import delete_items, download_file, get_downloads_folder, list_items, show_item
 from filemanager.crawler import index_files
 from filemanager.database import add_source, create_tables, delete_source, get_default_database_path, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
 from filemanager.devfolders import GIT_FOLDER, delete_dev_folder, find_dev_folders
 from filemanager.dvd import DvdConverter, find_dvd_folders, is_handbrake_installed, read_dvd
-from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, IndexSummary, NtfySettings, RemoteLogin, RemoteProtocol, SearchResult, Source, StoppedError
+from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, FolderContent, FolderItem, IndexSummary, ItemDeletionResult, NtfySettings, RemoteLogin, RemoteProtocol, SearchResult, Source, StoppedError
 from filemanager.filetypes import OTHER
 from filemanager.formatting import format_duration, format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
 from filemanager.remote import DEFAULT_PORTS, RemoteDrives, UnknownHostKeyError, check_remote_folder, clean_host, forget_unused_password
+from filemanager.remotedrive import RemoteDrive
 from filemanager.remotelog import RemoteLogEntry, remote_log
 from filemanager.tasks import delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_file, sources_overlap, summarize_indexing
 from filemanager.web import add_server_arguments, run_server
@@ -1299,6 +1301,337 @@ class DevFoldersScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
+class FilesScreen(ModalScreen[None]):
+    """
+    Browses the files and folders of a source as they are on disk right now, and deletes them.
+
+    Covers the whole screen, but is modal so that the app's keys cannot start indexing while something is deleted.
+    """
+
+    DEFAULT_CSS = """
+    FilesScreen {
+        background: $background;
+    }
+
+    #items-panel {
+        height: 1fr;
+        margin: 1 2;
+        border: round $primary;
+        border-title-color: $accent;
+        border-title-style: bold;
+        border-subtitle-color: $text-muted;
+    }
+
+    #items {
+        height: 1fr;
+        border: none;
+        background: transparent;
+    }
+
+    #items-message {
+        width: 1fr;
+        height: 1fr;
+        content-align: center middle;
+        text-align: center;
+        color: $text-muted;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "back", "Back"),
+        Binding("backspace,left", "go_up", "Up"),
+        Binding("space", "toggle_item", "Select"),
+        Binding("a", "toggle_all", "All / none"),
+        Binding("v", "view_file", "View in file manager"),
+        Binding("d", "download_file", "Download"),
+        Binding("r", "reload", "Reload"),
+        Binding("x,delete", "delete_items", "Delete"),
+    ]
+
+    def __init__(
+        self, database_path: str, source: Source, find_conflict: Callable[[], str | None], download: Callable[[str, str], None],
+    ) -> None:
+        """
+        find_conflict returns why nothing can be deleted right now, or None if it can. download gets the folder and name of
+        a file on the server, and continues in the background when this screen is closed.
+        """
+        super().__init__()
+        self._database_path = database_path
+        self._source = source
+        self._find_conflict = find_conflict
+        self._download = download
+        # Kept open, because connecting again for every folder would take too long. Only used by one thread at a time.
+        self._drives = RemoteDrives()
+        self._folder = ""
+        self._items: list[FolderItem] = []
+        self._selected: set[str] = set()
+        self._busy = False
+        """Whether a folder is being loaded or something is being deleted."""
+        self._deleting = False
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        with Container(id="items-panel") as panel:
+            panel.border_subtitle = "enter open · backspace up · space select · x delete"
+            yield OptionList(id="items")
+            yield Static(id="items-message", markup=False)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.sub_title = f"Files in {self._source.name}"
+        self._open("")
+
+    def on_unmount(self) -> None:
+        if not self._busy:
+            self._drives.close()
+
+    def _show_message(self, message: str) -> None:
+        """Shows a message instead of the list."""
+        self.query_one("#items", OptionList).display = False
+        label = self.query_one("#items-message", Static)
+        label.update(message)
+        label.display = True
+
+    # Opening folders
+
+    def _open(self, folder: str, highlighted: str | None = None) -> None:
+        """Loads a folder, given by its path within the source, and moves the cursor to the item with the given name."""
+        self._busy = True
+        self._show_message("Opening the folder…")
+        self._load(folder, highlighted)
+
+    @work(thread=True)
+    def _load(self, folder: str, highlighted: str | None) -> None:
+        content: FolderContent | None = None
+        error = ""
+        try:
+            content = list_items(self._source, folder, self._get_drive())
+        except OSError as caught:
+            error = str(caught)
+            self._drives.close()  # The connection may not work anymore.
+        worker = cast(Worker[None], get_current_worker())
+        if worker.is_cancelled:
+            self._drives.close()
+            return
+        self.app.call_from_thread(self._loaded, folder, content, error, highlighted)  # pyright: ignore[reportUnknownMemberType]
+
+    def _get_drive(self) -> RemoteDrive | None:
+        return None if self._source.remote is None else self._drives.get(self._source.remote)
+
+    def _loaded(self, folder: str, content: FolderContent | None, error: str, highlighted: str | None) -> None:
+        self._busy = False
+        self._folder = folder
+        self._selected.clear()
+        self._items = [] if content is None else content.items
+        title = f"▤ {self._source.name}/{folder}"
+        self.query_one("#items-panel", Container).border_title = Text(title)
+        if content is None:
+            self._show_message(f"Could not open the folder.\n\n{error}\n\nPress r to try again.")
+            return
+        if content.unreadable_count:
+            self.notify(
+                "Their names are not valid UTF-8. Deleting this folder would delete them too.",
+                title=f"{plural(content.unreadable_count, 'item')} not shown", severity="warning",
+            )
+        if not self._items:
+            self._show_message("There are no files or folders in here.")
+            return
+        option_list = self.query_one("#items", OptionList)
+        option_list.clear_options()
+        option_list.add_options([Option(self._label(item)) for item in self._items])
+        self.query_one("#items-message", Static).display = False
+        option_list.display = True
+        names = [item.name for item in self._items]
+        option_list.highlighted = names.index(highlighted) if highlighted in names else 0
+        option_list.focus()
+
+    def _label(self, item: FolderItem) -> Text:
+        is_selected = item.name in self._selected
+        # Line breaks and control characters in a name would break the layout.
+        name = "".join(char if char.isprintable() else "�" for char in item.name)
+        modified = time.strftime("%Y-%m-%d %H:%M", time.localtime(item.modified)) if item.modified > 0 else ""
+        size = "" if item.kind == "folder" else format_size(item.size_bytes)
+        label = Text.assemble(
+            ("■ " if is_selected else "□ ", "bold red" if is_selected else "dim"),
+            (f"{size:>10}  {modified:16}  ", "dim"),
+            (f"{name}/", "bold cyan") if item.kind == "folder" else name,
+            (" (link)", "dim") if item.kind == "link" else "",
+        )
+        label.no_wrap = True
+        label.overflow = "ellipsis"
+        return label
+
+    def action_go_up(self) -> None:
+        if not self._busy and self._folder:
+            parent, _, name = self._folder.rpartition("/")
+            self._open(parent, name)
+
+    def action_reload(self) -> None:
+        if not self._busy:
+            item = self._highlighted()
+            self._open(self._folder, item.name if item else None)
+
+    @on(OptionList.OptionSelected, "#items")
+    def _item_chosen(self, event: OptionList.OptionSelected) -> None:
+        if self._busy:
+            return
+        item = self._items[event.option_index]
+        if item.kind == "folder":
+            self._open(f"{self._folder}/{item.name}" if self._folder else item.name)
+        else:
+            self._toggle([event.option_index])
+
+    # Viewing and downloading
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Only offers viewing for files on this computer, and downloading for the ones on a server."""
+        if action == "view_file":
+            return self._source.remote is None
+        if action == "download_file":
+            return self._source.remote is not None
+        return True
+
+    def action_view_file(self) -> None:
+        item = self._highlighted()
+        if self._busy or item is None:
+            return
+        if item.kind == "folder":
+            self.notify("Choose a file to view.", severity="warning")
+            return
+        self._show_file(self._folder, item.name)
+
+    @work(thread=True)
+    def _show_file(self, folder: str, name: str) -> None:
+        """Runs in a background thread, because starting the file manager can take a moment."""
+        try:
+            show_item(self._source, folder, name)
+        except OSError as error:
+            self.app.call_from_thread(  # pyright: ignore[reportUnknownMemberType]
+                self.notify, str(error), title="Could not show file", severity="error", markup=False
+            )
+
+    def action_download_file(self) -> None:
+        item = self._highlighted()
+        if self._busy or item is None:
+            return
+        if item.kind != "file":
+            self.notify("Only files can be downloaded.", severity="warning")
+            return
+        self._download(self._folder, item.name)
+
+    # Selecting
+
+    def _highlighted(self) -> FolderItem | None:
+        index = self.query_one("#items", OptionList).highlighted
+        return self._items[index] if index is not None and index < len(self._items) else None
+
+    def _toggle(self, indexes: list[int]) -> None:
+        """Selects all of these items, or deselects them if they are all selected already."""
+        names = {self._items[index].name for index in indexes}
+        if names <= self._selected:
+            self._selected -= names
+        else:
+            self._selected |= names
+        option_list = self.query_one("#items", OptionList)
+        for index in indexes:
+            option_list.replace_option_prompt_at_index(index, self._label(self._items[index]))
+
+    def action_toggle_item(self) -> None:
+        index = self.query_one("#items", OptionList).highlighted
+        if not self._busy and self._items and index is not None:
+            self._toggle([index])
+
+    def action_toggle_all(self) -> None:
+        if not self._busy:
+            self._toggle(list(range(len(self._items))))
+
+    # Deleting
+
+    def action_delete_items(self) -> None:
+        """Deletes the selected items, or the one under the cursor if none are selected."""
+        if self._busy or not self._items:
+            return
+        highlighted = self._highlighted()
+        items = [item for item in self._items if item.name in self._selected] or ([highlighted] if highlighted else [])
+        if not items:
+            return
+        conflict = self._find_conflict()
+        if conflict is not None:
+            self.notify(conflict, severity="warning", markup=False)
+            return
+
+        def on_answer(confirmed: bool | None) -> None:
+            if not confirmed:
+                return
+            # Indexing can have finished, but not started, while the dialog was open.
+            self._busy = self._deleting = True
+            self._show_message("Deleting…")
+            self._delete(items)
+
+        files = [item for item in items if item.kind != "folder"]
+        folder_count = len(items) - len(files)
+        size = format_size(sum(item.size_bytes for item in files))
+        if len(items) == 1:
+            path = f"{self._folder}/{items[0].name}" if self._folder else items[0].name
+            subject = f"{path}/" if folder_count else f"{path} ({size})"
+        else:
+            parts = [plural(folder_count, "folder")] if folder_count else []
+            parts += [f"{plural(len(files), 'file')} ({size})"] if files else []
+            subject = " and ".join(parts)
+        dialog = ConfirmDeleteScreen(
+            title="Delete selected items" if len(items) > 1 else "Delete folder" if folder_count else "Delete file",
+            message=f"{'These' if len(items) > 1 else 'This'} will be deleted from "
+            f"{'disk' if self._source.remote is None else 'the server'} and removed from the index:",
+            subject=subject,
+            warning=f"{'Folders are deleted with everything in them. ' if folder_count else ''}This cannot be undone.",
+        )
+        self.app.push_screen(dialog, on_answer)  # pyright: ignore[reportUnknownMemberType]
+
+    @work(thread=True)
+    def _delete(self, items: list[FolderItem]) -> None:
+        """Runs in a background thread with its own connection, since large folders take a while to delete."""
+        worker = cast(Worker[None], get_current_worker())
+
+        def on_progress(done: int, name: str) -> None:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(  # pyright: ignore[reportUnknownMemberType]
+                    self._show_message, f"Deleting {done + 1:,} of {len(items):,}…\n\n{name}"
+                )
+
+        result = ItemDeletionResult()
+        error = ""
+        try:
+            with closing(connect(self._database_path)) as connection:
+                chosen = {item.name: item.kind == "folder" for item in items}
+                result = delete_items(connection, self._source, self._folder, chosen, self._get_drive(), on_progress)
+        except (OSError, DatabaseError) as caught:
+            error = str(caught)
+        if result.failed:
+            name, reason = result.failed[0]
+            more = f"\n… and {len(result.failed) - 1:,} more" if len(result.failed) > 1 else ""
+            error = f"{name}\n{reason}{more}"
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._deleted, result.deleted, error)  # pyright: ignore[reportUnknownMemberType]
+
+    def _deleted(self, deleted: list[str], error: str) -> None:
+        self._busy = self._deleting = False
+        if deleted:
+            self.notify(deleted[0] if len(deleted) == 1 else "", title=f"Deleted {plural(len(deleted), 'item')}", markup=False)
+        if error:
+            self.notify(error, title="Could not delete everything", severity="error", markup=False)
+        # Keeps the cursor where it was.
+        gone = set(deleted)
+        index = self.query_one("#items", OptionList).highlighted or 0
+        following = [item.name for item in [*self._items[index:], *reversed(self._items[:index])] if item.name not in gone]
+        self._open(self._folder, following[0] if following else None)
+
+    def action_back(self) -> None:
+        if self._deleting:
+            self.notify("Files are still being deleted.", severity="warning")
+            return
+        self.dismiss(None)
+
+
 class DvdScreen(ModalScreen[list[Dvd] | None]):
     """
     Lists the DVD folders of a source. Returns the ones to convert, or None when cancelled.
@@ -1824,6 +2157,7 @@ class FileManagerApp(App[None]):
         Binding("i", "index_source", "(Re)index"),
         Binding("d", "show_duplicates", "Duplicates"),
         Binding("c", "compare_sources", "Compare"),
+        Binding("b", "browse_files", "Files"),
         Binding("t", "show_statistics", "Statistics"),
         Binding("s,slash", "search", "Search"),
         Binding("f", "show_dev_folders", "Dev folders"),
@@ -1861,7 +2195,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates · c compare · t statistics · s search · f dev folders · v DVDs · o OCR · r reset · x delete · , settings · l server console"
+            panel.border_subtitle = "a add · i index · d duplicates · c compare · b files · t statistics · s search · f dev folders · v DVDs · o OCR · r reset · x delete · , settings · l server console"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(
@@ -2238,6 +2572,50 @@ class FileManagerApp(App[None]):
             self.notify(f"{source.name} has no indexed files. Press i to index it.", severity="warning")
             return
         self.push_screen(StatisticsScreen(source, stats))
+
+    # Browsing files
+
+    def action_browse_files(self) -> None:
+        source = self._selected_source()
+        if source is None or source.id is None:
+            self.notify("Add or select a source first.", severity="warning")
+            return
+        # Refresh the file counts once the screen is closed, since files may have been deleted there.
+        self.push_screen(
+            FilesScreen(
+                self._database_path, source, lambda: self._find_deletion_conflict(source),
+                lambda folder, name: self._start_download(source, folder, name),
+            ),
+            lambda _: self.refresh_sources(),
+        )
+
+    def _start_download(self, source: Source, folder: str, name: str) -> None:
+        self.notify(name, title="Downloading…", markup=False)
+        self._download_file(source, folder, name)
+
+    @work(thread=True)
+    def _download_file(self, source: Source, folder: str, name: str) -> None:
+        """Belongs to the app instead of the screen, so that it continues when the screen is closed. Ends when the app is quit."""
+        try:
+            target = download_file(source, folder, name, get_downloads_folder(), self._stopped)
+        except StoppedError:
+            return
+        except OSError as error:
+            text, title, severity = str(error), f"Could not download {name}", "error"
+        else:
+            text, title, severity = str(target), "Downloaded", "information"
+        if not self._stopped.is_set():
+            self.call_from_thread(self.notify, text, title=title, severity=severity, markup=False)  # pyright: ignore[reportUnknownMemberType]
+
+    def _find_deletion_conflict(self, source: Source) -> str | None:
+        """Returns why files of a source must not be deleted right now, or None if they can be."""
+        # Indexing fails when files disappear, so sources that share files with this one must not be indexed either.
+        for other in self.load_sources():
+            if other.id in self._indexing and sources_overlap(source, other):
+                return f"{other.name} is still being indexed, try again when it is done."
+        if self._converter is not None and sources_overlap(source, self._converter.source):
+            return "DVDs in this folder are being converted, try again when they are done."
+        return None
 
     # Deleting development folders
 

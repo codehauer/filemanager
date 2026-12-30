@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from itertools import count
 from pathlib import Path
 from sqlite3 import Error as DatabaseError, connect
-from threading import Event, RLock, Thread
+from threading import Event, Lock, RLock, Thread
 import time
 from typing import Literal
 
@@ -19,6 +19,7 @@ from filemanager.entities import DevFolder, Dvd, Source, StoppedError
 from filemanager.formatting import format_size, plural
 from filemanager.notifications import send_index_notification
 from filemanager.remote import RemoteDrives
+from filemanager.remotedrive import RemoteDrive
 from filemanager.tasks import sources_overlap, summarize_indexing
 
 Severity = Literal["info", "error"]
@@ -82,6 +83,9 @@ class Jobs:
         """Short messages that every open page shows once."""
         self.notices: dict[int, Message] = {}
         """Messages that stay visible until they are dismissed."""
+        # Kept open, because connecting again for every folder that is opened would take too long.
+        self._browsing_drives = RemoteDrives()
+        self._browsing_lock = Lock()
         self._database_path = database_path
         self._stopped = Event()
         self._ids = count(1)
@@ -104,6 +108,21 @@ class Jobs:
             converter.stop()
         for thread in self._unfinished:
             thread.join()
+        self.close_browsing_drives()
+
+    # Browsing
+
+    def get_browsing_drive(self, source: Source) -> RemoteDrive | None:
+        """Returns the connection to the server of a source, or None if the source is on this computer."""
+        if source.remote is None:
+            return None
+        with self._browsing_lock:
+            return self._browsing_drives.get(source.remote)
+
+    def close_browsing_drives(self) -> None:
+        """Makes browsing connect again, because a connection does not work anymore or the login may have changed."""
+        with self._browsing_lock:
+            self._browsing_drives.close()
 
     def notify(self, title: str, text: str = "", severity: Severity = "info") -> None:
         self.messages.append(Message(next(self._ids), title, text, severity))
@@ -128,6 +147,10 @@ class Jobs:
         if any(job.status == "deleting" for job in list(self.dev_folders.values())):
             raise ConflictError("Development folders are still being deleted, try again when that is done.")
 
+    def check_not_converting(self, source: Source) -> None:
+        if self.converter is not None and sources_overlap(source, self.converter.source):
+            raise ConflictError("DVDs in this folder are being converted, try again when they are done.")
+
     # Indexing
 
     def start_indexing(self, source: Source) -> None:
@@ -135,8 +158,7 @@ class Jobs:
         with self.lock:
             if source.id in self.indexing:
                 raise ConflictError(f"{source.name} is already being indexed.")
-            if self.converter is not None and sources_overlap(source, self.converter.source):
-                raise ConflictError("DVDs in this folder are being converted, try again when they are done.")
+            self.check_not_converting(source)
             self.check_not_deleting_folders()
             job = self.indexing[source.id] = IndexJob(source)
         self._start(lambda: self._index(job))

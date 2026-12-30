@@ -46,6 +46,10 @@ HASH_CHANNELS = 4
 MAX_FILES_PER_COMMAND = 50
 MAX_COMMAND_LENGTH = 8000
 
+READ_SIZE = 32 * 1024
+"""How much one SFTP request reads. Servers do not have to support more."""
+READ_AHEAD_SIZE = 4 * 1024 * 1024
+
 UNKNOWN_COMMAND = 127
 """The exit code of shells for a command that does not exist."""
 
@@ -459,6 +463,19 @@ class SshDrive(RemoteDrive):
         with self._sftp("get", path) as sftp:
             sftp.get(path, str(target))
 
+    def read_file(self, path: str) -> Iterator[bytes]:
+        with self._sftp("get", path) as sftp, sftp.open(path, "rb") as file:
+            size = file.stat().st_size or 0
+            # Waiting for the answer to each small request would be slow, so many are sent at once. It is not done for the
+            # whole file, because everything that is not used yet stays in memory.
+            for start in range(0, size, READ_AHEAD_SIZE):
+                end = min(start + READ_AHEAD_SIZE, size)
+                parts = [(offset, min(READ_SIZE, end - offset)) for offset in range(start, end, READ_SIZE)]
+                data = b"".join(file.readv(parts))
+                if len(data) != end - start:
+                    raise RemoteError(f"{path} could not be downloaded completely.")
+                yield data
+
     def remove_file(self, path: str) -> None:
         with self._sftp("rm", path) as sftp:
             sftp.remove(path)
@@ -679,8 +696,12 @@ class RemoteDrives:
         return self
 
     def __exit__(self, kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None) -> None:
-        for drive in self._drives.values():
-            drive.close()
+        self.close()
+
+    def close(self) -> None:
+        """Closes all connections. They are opened again when they are needed."""
+        while self._drives:
+            self._drives.popitem()[1].close()
 
     def get(self, login: RemoteLogin) -> RemoteDrive:
         """Returns the connection to a server. Connects again if it was lost."""
