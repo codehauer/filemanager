@@ -3111,7 +3111,7 @@ def main() -> None:
     add_server_arguments(parser)
     arguments = parser.parse_args()
     if arguments.web:
-        run_server(arguments.port, not arguments.no_browser)
+        run_server(arguments.host, arguments.port, not arguments.no_browser)
     else:
         FileManagerApp(get_default_database_path()).run()
 

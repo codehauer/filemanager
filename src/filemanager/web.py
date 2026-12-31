@@ -1,10 +1,12 @@
-"""The web interface: a server for this computer only, with an API and the pages built from the web folder."""
+"""The web interface: a server, by default for this computer only, with an API and the pages built from the web folder."""
 
 from argparse import ArgumentParser
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, closing, suppress
+from ipaddress import ip_address
 import os
 from pathlib import Path
+from socket import gethostname
 from sqlite3 import Connection, Error as DatabaseError, connect
 from typing import Annotated, Literal
 from urllib.parse import quote
@@ -35,10 +37,12 @@ from filemanager.tasks import (
 )
 
 PAGES_FOLDER = Path(__file__).parent / "webui"
+DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+HOST_VARIABLE = "FILEMANAGER_HOST"
+PORT_VARIABLE = "FILEMANAGER_PORT"
 MAX_SEARCH_RESULTS = 100
 
-ALLOWED_HOSTS = {"localhost", "127.0.0.1"}
 REQUIRED_HEADER = "X-Filemanager"
 
 # What the API receives and returns
@@ -785,10 +789,20 @@ def unknown_api_path(path: str) -> None:
 
 # The server
 
-def create_app(database_path: str) -> FastAPI:
+def _is_ip_address(host: str) -> bool:
+    try:
+        ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+def create_app(database_path: str, host: str = DEFAULT_HOST) -> FastAPI:
+    """The host is the one that the server is bound to, so that its pages can be opened with that name."""
     with closing(connect(database_path)) as connection:
         create_tables(connection)
     jobs = Jobs(database_path)
+    own_name = gethostname().lower()
+    allowed_names = {"localhost", host.lower(), own_name, f"{own_name}.local"}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
@@ -807,11 +821,13 @@ def create_app(database_path: str) -> FastAPI:
         """
         Keeps other websites in the same browser from using the API, which can delete files.
 
-        A website can point its own domain to this computer, but then the host is wrong. It can also send requests
-        here directly, but not with a custom header. Neither can it show the pages in a frame to steal clicks.
+        A website can point its own domain to this computer, but then the host is wrong: it is neither an IP address
+        nor a name of this computer. It can also send requests here directly, but not with a custom header. Neither
+        can it show the pages in a frame to steal clicks.
         """
-        if request.url.hostname not in ALLOWED_HOSTS:
-            return JSONResponse({"detail": "Open this page with localhost or 127.0.0.1."}, 403)
+        requested_host = request.url.hostname or ""
+        if requested_host not in allowed_names and not _is_ip_address(requested_host):
+            return JSONResponse({"detail": "Open this page with the IP address or name of the computer it runs on."}, 403)
         if request.method not in ("GET", "HEAD") and REQUIRED_HEADER not in request.headers:
             return JSONResponse({"detail": f"The {REQUIRED_HEADER} header is missing."}, 403)
         response = await call_next(request)
@@ -846,17 +862,36 @@ def create_app(database_path: str) -> FastAPI:
     return app
 
 def add_server_arguments(parser: ArgumentParser) -> None:
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port of the web app (default: {DEFAULT_PORT})")
+    """Arguments win over environment variables. Empty variables count as not set, as an empty host means all networks."""
+    parser.add_argument(
+        "--host", default=os.environ.get(HOST_VARIABLE) or DEFAULT_HOST,
+        help=f"address the web app is bound to, 0.0.0.0 for all networks (default: ${HOST_VARIABLE} or {DEFAULT_HOST}, only this computer)",
+    )
+    parser.add_argument(
+        "--port", type=int, default=os.environ.get(PORT_VARIABLE) or DEFAULT_PORT,
+        help=f"port of the web app (default: ${PORT_VARIABLE} or {DEFAULT_PORT})",
+    )
     parser.add_argument("--no-browser", action="store_true", help="only start the server of the web app")
 
-def run_server(port: int, open_browser: bool) -> None:
+def _get_url(address: str, port: int) -> str:
+    """Where this computer can open the web app if it is bound to the address."""
+    if address == DEFAULT_HOST or ip_address(address).is_unspecified:
+        return f"http://localhost:{port}"
+    return f"http://[{address}]:{port}" if ":" in address else f"http://{address}:{port}"
+
+def run_server(host: str, port: int, open_browser: bool) -> None:
     """Runs the web app until it is quit with Ctrl+C."""
-    config = uvicorn.Config(create_app(get_default_database_path()), host="127.0.0.1", port=port, log_level="warning")
+    config = uvicorn.Config(create_app(get_default_database_path(), host), host=host, port=port, log_level="warning")
     socket = config.bind_socket()
     # The browser can connect from now on and just waits until the server has started.
     socket.listen()
-    url = f"http://localhost:{socket.getsockname()[1]}"
+    # The host can be a name, so what counts is the address that it turned out to be.
+    address, bound_port = socket.getsockname()[:2]
+    url = _get_url(address, bound_port)
     print(f"filemanager is running on {url} (press Ctrl+C to quit)")
+    if not ip_address(address).is_loopback:
+        print("Warning: Other computers can reach it too. There is no login and no encryption, so anyone who can connect")
+        print("can see and delete your files. Only do this in a network that you trust.")
     if open_browser:
         webbrowser.open(url)
     with suppress(KeyboardInterrupt):  # Raised again by uvicorn after it has shut down properly.
@@ -866,7 +901,7 @@ def main() -> None:
     parser = ArgumentParser(prog="filemanager-web", description="Opens filemanager in the browser.")
     add_server_arguments(parser)
     arguments = parser.parse_args()
-    run_server(arguments.port, not arguments.no_browser)
+    run_server(arguments.host, arguments.port, not arguments.no_browser)
 
 if __name__ == "__main__":
     main()

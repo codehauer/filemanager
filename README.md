@@ -60,9 +60,19 @@ uv run filemanager --web
 
 `uv run filemanager-web` does the same.
 
-Use `--port` to change the port (default: 8765) and `--no-browser` to only start the server. `Ctrl+C` quits it. Indexing and converting continue when the browser is closed, but not when the server is quit.
+Use `--host` and `--port` to change the address and port that the server is bound to (default: `127.0.0.1` and 8765), and `--no-browser` to only start the server. `Ctrl+C` quits it. Indexing and converting continue when the browser is closed, but not when the server is quit.
 
-The server can only be reached from your own computer, and requests from other websites are refused. There is no login, so other users who are logged in on the same computer can use it too while it is running.
+By default, the server can only be reached from your own computer, and requests from other websites are refused. There is no login, so other users who are logged in on the same computer can use it too while it is running.
+
+You can also set the address and port with the environment variables `FILEMANAGER_HOST` and `FILEMANAGER_PORT`. `--host` and `--port` take precedence over them.
+
+To open the web app from other devices, bind it to all networks, or to one address of your computer:
+
+```sh
+uv run filemanager --web --host 0.0.0.0 --port 9000
+```
+
+Then open `http://<IP address or name of your computer>:9000` on the other device. Only do this in a network that you trust: anyone who can connect can see and delete your files, and everything is sent unencrypted, including passwords that you enter for remote drives. Your firewall may have to allow the port.
 
 ### Installing
 
