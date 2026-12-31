@@ -7,11 +7,12 @@ import {Layout, LayoutContent, LayoutFooter} from '@astryxdesign/core/Layout';
 import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
 import {Text} from '@astryxdesign/core/Text';
 import {VStack} from '@astryxdesign/core/VStack';
-import {Files, Folder, LayoutGrid, Plus, Settings, SquareTerminal} from 'lucide-react';
+import {Files, Folder, LayoutGrid, LogOut, Plus, Settings, SquareTerminal} from 'lucide-react';
 import {useState} from 'react';
 
 import {ActivityPanel, Notices, useActivityEffects} from './ActivityPanel';
-import {activityQuery, sourcesQuery, type IndexProgress} from './api';
+import {activityQuery, loginQuery, logOut, sourcesQuery, type IndexProgress} from './api';
+import {useRun} from './components';
 import {AddSourceDialog, SettingsDialog} from './dialogs';
 import {RemoteConsole} from './RemoteConsole';
 
@@ -19,6 +20,8 @@ export function App() {
   useActivityEffects();
   const {data: sources = []} = useQuery(sourcesQuery);
   const {data: activity} = useQuery(activityQuery);
+  const {data: login} = useQuery(loginQuery);
+  const run = useRun();
   const {pathname} = useLocation();
   const [openDialog, setOpenDialog] = useState<'add' | 'settings'>();
   const [isConsoleOpen, setIsConsoleOpen] = useState(false);
@@ -35,6 +38,9 @@ export function App() {
             onClick={() => setIsConsoleOpen(!isConsoleOpen)}
           />
           <SideNavItem label="Settings" icon={Settings} onClick={() => setOpenDialog('settings')} />
+          {login?.is_required && (
+            <SideNavItem label="Log out" icon={LogOut} onClick={() => void run(logOut, 'Could not log out')} />
+          )}
         </>
       }
     >

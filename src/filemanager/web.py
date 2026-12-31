@@ -1,6 +1,6 @@
 """The web interface: a server, by default for this computer only, with an API and the pages built from the web folder."""
 
-from argparse import ArgumentParser
+from argparse import ArgumentParser, ArgumentTypeError, Namespace
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, closing, suppress
 from ipaddress import ip_address
@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 from socket import gethostname
 from sqlite3 import Connection, Error as DatabaseError, connect
+import sys
 from typing import Annotated, Literal
 from urllib.parse import quote
 import webbrowser
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -21,12 +23,16 @@ import uvicorn
 from filemanager.browser import delete_items, list_items, open_download, show_item
 from filemanager.database import (
     add_source, create_tables, delete_source, get_default_database_path, get_file, get_ntfy_settings,
-    get_source_totals, get_sources, get_totals_by_source, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr,
+    get_password_hash, get_source_totals, get_sources, get_totals_by_source, has_text, reset_source, save_ntfy_settings,
+    save_password_hash, search_files, set_source_ocr,
 )
 from filemanager.dvd import is_handbrake_installed
 from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, ItemKind, NtfySettings, RemoteLogin, RemoteProtocol, Source
 from filemanager.folders import delete_duplicate_folders, find_duplicate_folders, get_freeable_bytes
 from filemanager.jobs import ConflictError, Jobs, Message, split_path
+from filemanager.login import (
+    MAX_PASSWORD_LENGTH, SESSION_SECONDS, LoginGuard, TooManyFailuresError, ask_for_password, hash_password, is_logged_in, log_out,
+)
 from filemanager.notifications import is_valid_server_url, is_valid_topic
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
 from filemanager.remote import RemoteDrives, UnknownHostKeyError, check_remote_folder, clean_host, forget_unused_password
@@ -41,11 +47,26 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 HOST_VARIABLE = "FILEMANAGER_HOST"
 PORT_VARIABLE = "FILEMANAGER_PORT"
+DOMAIN_VARIABLE = "FILEMANAGER_DOMAIN"
 MAX_SEARCH_RESULTS = 100
 
 REQUIRED_HEADER = "X-Filemanager"
+SESSION_COOKIE = "filemanager_session"
+# The only part of the API that can be used without being logged in.
+SESSION_PATH = "/api/session"
+# If one of them is there, the request came through a proxy, so probably from another computer.
+PROXY_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP")
+PASSWORD_MISSING_MESSAGE = "The web app needs a password before other computers can use it. Set one with: filemanager --set-password"
 
 # What the API receives and returns
+
+class LoginState(BaseModel):
+    is_required: bool
+    """Whether there is a password. Without one, the app can only be used on this computer."""
+    is_logged_in: bool
+
+class Login(BaseModel):
+    password: str = Field(max_length=MAX_PASSWORD_LENGTH)
 
 class SourceData(BaseModel):
     id: int
@@ -331,6 +352,46 @@ def to_message_data(message: Message) -> MessageData:
     return MessageData(id=message.id, title=message.title, text=message.text, severity=message.severity)
 
 api = APIRouter(prefix="/api")
+
+# Login
+
+@api.get("/session")
+def read_login_state(request: Request, connection: ConnectionDependency) -> LoginState:
+    return LoginState(
+        is_required=get_password_hash(connection) is not None,
+        is_logged_in=find_login_problem(request, connection) is None,
+    )
+
+@api.post("/session", status_code=204)
+def log_in(data: Login, request: Request, response: Response, connection: ConnectionDependency) -> None:
+    guard: LoginGuard = request.app.state.login_guard
+    client = "" if request.client is None else request.client.host
+    try:
+        token = guard.log_in(connection, data.password, client)
+    except TooManyFailuresError as error:
+        raise HTTPException(429, str(error)) from None
+    if token is None:
+        raise HTTPException(401, "The password is wrong.")
+    response.set_cookie(
+        SESSION_COOKIE, token, max_age=SESSION_SECONDS, httponly=True, samesite="strict",
+        # The domain is only meant to be used with HTTPS, even if the proxy does not tell that it was used.
+        secure=request.url.scheme == "https" or request.url.hostname == request.app.state.domain,
+    )
+
+@api.delete("/session", status_code=204)
+def end_session(request: Request, response: Response, connection: ConnectionDependency) -> None:
+    token = request.cookies.get(SESSION_COOKIE)
+    if token is not None:
+        log_out(connection, token)
+    response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="strict")
+
+def find_login_problem(request: Request, connection: Connection) -> str | None:
+    """Returns why a request must not use the API, or None if it may."""
+    if get_password_hash(connection) is not None:
+        return None if is_logged_in(connection, request.cookies.get(SESSION_COOKIE)) else "Please log in."
+    # The password can also be removed while the server is running, which must not open it to everyone.
+    is_from_proxy = any(header in request.headers for header in PROXY_HEADERS)
+    return PASSWORD_MISSING_MESSAGE if request.app.state.requires_password or is_from_proxy else None
 
 # Background work
 
@@ -796,13 +857,18 @@ def _is_ip_address(host: str) -> bool:
         return False
     return True
 
-def create_app(database_path: str, host: str = DEFAULT_HOST) -> FastAPI:
-    """The host is the one that the server is bound to, so that its pages can be opened with that name."""
+def create_app(database_path: str, host: str = DEFAULT_HOST, domain: str | None = None) -> FastAPI:
+    """
+    The host is the one that the server is bound to, the domain the one of a proxy in front of it. The pages can be
+    opened with both names.
+    """
     with closing(connect(database_path)) as connection:
         create_tables(connection)
     jobs = Jobs(database_path)
     own_name = gethostname().lower()
     allowed_names = {"localhost", host.lower(), own_name, f"{own_name}.local"}
+    if domain is not None:
+        allowed_names.add(domain)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
@@ -813,13 +879,21 @@ def create_app(database_path: str, host: str = DEFAULT_HOST) -> FastAPI:
     app = FastAPI(title="filemanager", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.jobs = jobs
     app.state.database_path = database_path
+    app.state.login_guard = LoginGuard()
+    app.state.domain = domain
+    app.state.requires_password = domain is not None
+
+    def find_problem(request: Request) -> str | None:
+        with closing(connect(database_path)) as connection:
+            return find_login_problem(request, connection)
 
     @app.middleware("http")
     async def protect(  # pyright: ignore[reportUnusedFunction]
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         """
-        Keeps other websites in the same browser from using the API, which can delete files.
+        Only lets logged in users use the API, and keeps other websites in the same browser from using it, because it can
+        delete files. The pages themselves are public, they contain no data.
 
         A website can point its own domain to this computer, but then the host is wrong: it is neither an IP address
         nor a name of this computer. It can also send requests here directly, but not with a custom header. Neither
@@ -830,7 +904,15 @@ def create_app(database_path: str, host: str = DEFAULT_HOST) -> FastAPI:
             return JSONResponse({"detail": "Open this page with the IP address or name of the computer it runs on."}, 403)
         if request.method not in ("GET", "HEAD") and REQUIRED_HEADER not in request.headers:
             return JSONResponse({"detail": f"The {REQUIRED_HEADER} header is missing."}, 403)
+        path: str = request.scope["path"]
+        is_api = path == "/api" or path.startswith("/api/")
+        if is_api and path != SESSION_PATH:
+            problem = await run_in_threadpool(find_problem, request)
+            if problem is not None:
+                return JSONResponse({"detail": problem}, 401)
         response = await call_next(request)
+        if is_api:
+            response.headers["Cache-Control"] = "no-store"
         response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
@@ -871,7 +953,36 @@ def add_server_arguments(parser: ArgumentParser) -> None:
         "--port", type=int, default=os.environ.get(PORT_VARIABLE) or DEFAULT_PORT,
         help=f"port of the web app (default: ${PORT_VARIABLE} or {DEFAULT_PORT})",
     )
+    parser.add_argument(
+        "--domain", type=_parse_domain, default=os.environ.get(DOMAIN_VARIABLE) or None,
+        help=f"domain of a proxy with HTTPS that passes requests on to the web app (default: ${DOMAIN_VARIABLE})",
+    )
     parser.add_argument("--no-browser", action="store_true", help="only start the server of the web app")
+    passwords = parser.add_mutually_exclusive_group()
+    passwords.add_argument("--set-password", action="store_true", help="set the password of the web app, log out all browsers and quit")
+    passwords.add_argument("--remove-password", action="store_true", help="remove the password of the web app and quit")
+
+def _parse_domain(text: str) -> str:
+    domain = text.strip().lower()
+    if not domain or any(character in domain for character in "/: "):
+        raise ArgumentTypeError(f"{text!r} is not a domain. Enter it without https:// and port, like files.example.com")
+    return domain
+
+def change_password(arguments: Namespace) -> bool:
+    """Sets or removes the password if the arguments ask for it, and returns whether they did."""
+    if not arguments.set_password and not arguments.remove_password:
+        return False
+    try:
+        password_hash = hash_password(ask_for_password()) if arguments.set_password else None
+    except ValueError as error:
+        sys.exit(str(error))
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("The password was not changed.")
+    with closing(connect(get_default_database_path())) as connection:
+        create_tables(connection)
+        save_password_hash(connection, password_hash)
+    print("The password was removed." if password_hash is None else "The password was set. All browsers have to log in again.")
+    return True
 
 def _get_url(address: str, port: int) -> str:
     """Where this computer can open the web app if it is bound to the address."""
@@ -879,19 +990,30 @@ def _get_url(address: str, port: int) -> str:
         return f"http://localhost:{port}"
     return f"http://[{address}]:{port}" if ":" in address else f"http://{address}:{port}"
 
-def run_server(host: str, port: int, open_browser: bool) -> None:
+def run_server(host: str, port: int, open_browser: bool, domain: str | None = None) -> None:
     """Runs the web app until it is quit with Ctrl+C."""
-    config = uvicorn.Config(create_app(get_default_database_path(), host), host=host, port=port, log_level="warning")
+    database_path = get_default_database_path()
+    app = create_app(database_path, host, domain)
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     socket = config.bind_socket()
-    # The browser can connect from now on and just waits until the server has started.
-    socket.listen()
     # The host can be a name, so what counts is the address that it turned out to be.
     address, bound_port = socket.getsockname()[:2]
+    is_in_network = not ip_address(address).is_loopback
+    app.state.requires_password = is_in_network or domain is not None
+    with closing(connect(database_path)) as connection:
+        has_password = get_password_hash(connection) is not None
+    if app.state.requires_password and not has_password:
+        socket.close()
+        sys.exit(PASSWORD_MISSING_MESSAGE)
+    # The browser can connect from now on and just waits until the server has started.
+    socket.listen()
     url = _get_url(address, bound_port)
     print(f"filemanager is running on {url} (press Ctrl+C to quit)")
-    if not ip_address(address).is_loopback:
-        print("Warning: Other computers can reach it too. There is no login and no encryption, so anyone who can connect")
-        print("can see and delete your files. Only do this in a network that you trust.")
+    if domain is not None:
+        print(f"The proxy has to make it available on https://{domain}")
+    if is_in_network:
+        print("Warning: Other computers can reach it without encryption, so others in the network could read the password.")
+        print("On the internet, only use it behind a proxy with HTTPS. The README describes how.")
     if open_browser:
         webbrowser.open(url)
     with suppress(KeyboardInterrupt):  # Raised again by uvicorn after it has shut down properly.
@@ -901,7 +1023,8 @@ def main() -> None:
     parser = ArgumentParser(prog="filemanager-web", description="Opens filemanager in the browser.")
     add_server_arguments(parser)
     arguments = parser.parse_args()
-    run_server(arguments.host, arguments.port, not arguments.no_browser)
+    if not change_password(arguments):
+        run_server(arguments.host, arguments.port, not arguments.no_browser, arguments.domain)
 
 if __name__ == "__main__":
     main()

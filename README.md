@@ -23,6 +23,7 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 - **Phone notifications**: get a push notification through [ntfy](https://ntfy.sh) when indexing finishes.
 - **Bulk deletion**: select copies in several duplicate groups and delete them together. If every copy in a group is selected, you are warned and have to agree to it explicitly. A progress bar shows how many files are done.
 - **Space overview**: duplicate groups are sorted by wasted space, with totals for groups, duplicate files and space that could be freed. A bar compares the size now with the size without duplicates.
+- **Login**: protect the web app with a password, so that it can run on a server.
 - **Safe deletion**: every delete has to be confirmed in a dialog, and *Cancel* has focus by default.
 
 ## Requirements
@@ -62,17 +63,64 @@ uv run filemanager --web
 
 Use `--host` and `--port` to change the address and port that the server is bound to (default: `127.0.0.1` and 8765), and `--no-browser` to only start the server. `Ctrl+C` quits it. Indexing and converting continue when the browser is closed, but not when the server is quit.
 
-By default, the server can only be reached from your own computer, and requests from other websites are refused. There is no login, so other users who are logged in on the same computer can use it too while it is running.
+By default, the server can only be reached from your own computer, and requests from other websites are refused. Without a password, other users who are logged in on the same computer can use it too while it is running.
 
-You can also set the address and port with the environment variables `FILEMANAGER_HOST` and `FILEMANAGER_PORT`. `--host` and `--port` take precedence over them.
+You can also set the address and port with the environment variables `FILEMANAGER_HOST` and `FILEMANAGER_PORT`, and `--domain` (see below) with `FILEMANAGER_DOMAIN`. The arguments take precedence over them.
 
-To open the web app from other devices, bind it to all networks, or to one address of your computer:
+#### Password
+
+```sh
+uv run filemanager --set-password
+```
+
+From then on, the web app asks for this password. There is one password for the whole app, not one for each person. Everyone who knows it can use everything in the app, including adding any folder that the user running the server can access, and deleting files.
+
+Browsers stay logged in for 7 days, also when the server is restarted. Setting the password again changes it and logs out all browsers, even while the server is running. `--remove-password` removes it. In scripts, the password can be passed on the standard input. The terminal app never asks for it.
+
+After 10 wrong passwords from one address, the login is blocked for it for up to 15 minutes.
+
+#### Other devices in your network
+
+Without a password, the server refuses to start if other computers could reach it. With one, bind it to all networks, or to one address of your computer:
 
 ```sh
 uv run filemanager --web --host 0.0.0.0 --port 9000
 ```
 
-Then open `http://<IP address or name of your computer>:9000` on the other device. Only do this in a network that you trust: anyone who can connect can see and delete your files, and everything is sent unencrypted, including passwords that you enter for remote drives. Your firewall may have to allow the port.
+Then open `http://<IP address or name of your computer>:9000` on the other device. Only do this in a network that you trust, because everything is sent unencrypted, including the password. Your firewall may have to allow the port.
+
+#### On a server
+
+On the internet, the web app needs a proxy in front of it that adds HTTPS. Keep the web app bound to `127.0.0.1`, so that it can only be reached through the proxy, and tell it your domain:
+
+```sh
+filemanager --set-password
+filemanager --web --no-browser --domain files.example.com
+```
+
+Run both as the same user, since each user has their own index and password. It should not be `root`, but a user that can only access the files that the app is meant for.
+
+With [Caddy](https://caddyserver.com/), which gets the certificate by itself, this is the whole `Caddyfile`:
+
+```
+files.example.com {
+    reverse_proxy 127.0.0.1:8765
+}
+```
+
+With nginx, add this to the `server` block that has your certificate:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8765;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 1h;  # Deleting many files can take long.
+}
+```
+
+The `X-Forwarded-For` header matters: without it, all visitors look like one, and somebody guessing passwords would block the login for you too. It is only trusted from `127.0.0.1`. If the proxy has another address, for example in a container, set the environment variable `FORWARDED_ALLOW_IPS` to it.
 
 ### Installing
 
@@ -271,13 +319,14 @@ These are for the terminal app.
 - A source cannot be indexed while its DVDs are being converted. The new mp4 files are added to the index the next time it is indexed.
 - Deleting a file removes it from disk **and** from the index. This cannot be undone.
 
-The database has three tables, plus the search index `files_fts`, which triggers keep in sync with `files`:
+The database has four tables, plus the search index `files_fts`, which triggers keep in sync with `files`:
 
 | Table | Columns |
 | --- | --- |
 | `sources` | `id`, `name`, `path`, `ocr_enabled`, and for remote drives `host`, `port`, `username`, `uses_password` |
 | `files` | `id`, `source_id`, `path`, `size_bytes`, `hash`, `text_content` (optional) |
-| `settings` | `key`, `value` |
+| `settings` | `key`, `value`, including a salted scrypt hash of the web app's password |
+| `sessions` | `token_hash`, `expires`, the browsers that are logged in |
 
 ## Project structure
 
@@ -301,12 +350,14 @@ src/filemanager/
 ├── tasks.py          # Finds duplicate groups within and across sources, deletes files
 ├── ui.py             # Textual app: screens, dialogs, widgets
 ├── web.py            # Server and API of the web app
+├── login.py          # Password and sessions of the web app
 ├── jobs.py           # Background work of the web app
 └── webui/            # The built pages, created from web/
 
 web/src/
 ├── api.ts            # Calls the API, types of its answers
 ├── router.tsx        # Addresses of the pages
+├── LoginGate.tsx     # Login page, shown until the user is logged in
 ├── App.tsx           # Navigation and frame around all pages
 ├── ActivityPanel.tsx # Progress and messages of background work
 ├── RemoteConsole.tsx # The commands that were run on servers

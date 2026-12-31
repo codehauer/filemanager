@@ -40,7 +40,7 @@ from filemanager.remote import DEFAULT_PORTS, RemoteDrives, UnknownHostKeyError,
 from filemanager.remotedrive import RemoteDrive
 from filemanager.remotelog import RemoteLogEntry, remote_log
 from filemanager.tasks import delete_duplicates, find_cross_source_duplicates, find_file_duplicates, get_file_type_stats, show_file, sources_overlap, summarize_indexing
-from filemanager.web import add_server_arguments, run_server
+from filemanager.web import add_server_arguments, change_password, run_server
 
 
 THEME = "tokyo-night"
@@ -3110,8 +3110,10 @@ def main() -> None:
     parser.add_argument("--web", action="store_true", help="open the web app in the browser instead of the terminal app")
     add_server_arguments(parser)
     arguments = parser.parse_args()
+    if change_password(arguments):
+        return
     if arguments.web:
-        run_server(arguments.host, arguments.port, not arguments.no_browser)
+        run_server(arguments.host, arguments.port, not arguments.no_browser, arguments.domain)
     else:
         FileManagerApp(get_default_database_path()).run()
 

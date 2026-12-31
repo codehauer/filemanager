@@ -1,6 +1,6 @@
 /** The API of the Python server. The types match the models in src/filemanager/web.py. */
 
-import {queryOptions, useQuery} from '@tanstack/react-query';
+import {QueryClient, queryOptions, useQuery} from '@tanstack/react-query';
 
 export interface Source {
   id: number;
@@ -213,6 +213,26 @@ export class ApiError extends Error {
   }
 }
 
+// The server usually runs on the same computer, so asking it again right away hardly ever helps.
+export const queryClient = new QueryClient({defaultOptions: {queries: {retry: false}}});
+
+export interface LoginState {
+  /** Whether there is a password at all. */
+  is_required: boolean;
+  is_logged_in: boolean;
+}
+
+export const loginQuery = queryOptions({
+  queryKey: ['session'],
+  queryFn: () => request<LoginState>('GET', '/session'),
+  staleTime: Infinity,
+});
+
+export async function logOut(): Promise<void> {
+  await request('DELETE', '/session');
+  await queryClient.invalidateQueries(loginQuery);
+}
+
 export async function request<T = void>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
   let response: Response;
   try {
@@ -227,6 +247,10 @@ export async function request<T = void>(method: 'GET' | 'POST' | 'PUT' | 'DELETE
   }
   const text = await response.text();
   if (!response.ok) {
+    if (response.status === 401 && path !== '/session') {
+      // The session has ended, so the login page has to be shown instead.
+      void queryClient.invalidateQueries(loginQuery);
+    }
     const {detail, fingerprint} = readError(text);
     throw new ApiError(detail ?? `The server answered with error ${response.status}.`, fingerprint);
   }

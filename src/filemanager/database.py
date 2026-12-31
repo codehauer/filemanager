@@ -48,6 +48,12 @@ statements = [
         value TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        expires REAL NOT NULL
+    )
+    """,
 ]
 
 # The full text index over files.text_content. It only stores the index, the text itself stays in files.
@@ -123,6 +129,32 @@ def save_ntfy_settings(connection: Connection, settings: NtfySettings) -> None:
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
             [("ntfy_topic", settings.topic), ("ntfy_server_url", settings.server_url)],
         )
+
+def get_password_hash(connection: Connection) -> str | None:
+    """Returns the hash of the web app's password, or None if it has none."""
+    row = connection.execute("SELECT value FROM settings WHERE key = 'password_hash'").fetchone()
+    return None if row is None else row[0]
+
+def save_password_hash(connection: Connection, password_hash: str | None) -> None:
+    """Changes or removes the password of the web app, and logs out all browsers."""
+    with connection:
+        connection.execute("DELETE FROM settings WHERE key = 'password_hash'")
+        if password_hash is not None:
+            connection.execute("INSERT INTO settings (key, value) VALUES ('password_hash', ?)", (password_hash,))
+        connection.execute("DELETE FROM sessions")
+
+def add_session(connection: Connection, token_hash: str, expires: float, now: float) -> None:
+    with connection:
+        connection.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
+        connection.execute("INSERT INTO sessions (token_hash, expires) VALUES (?, ?)", (token_hash, expires))
+
+def has_session(connection: Connection, token_hash: str, now: float) -> bool:
+    row = connection.execute("SELECT 1 FROM sessions WHERE token_hash = ? AND expires > ?", (token_hash, now)).fetchone()
+    return row is not None
+
+def delete_session(connection: Connection, token_hash: str) -> None:
+    with connection:
+        connection.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
 
 def get_source_totals(connection: Connection, source: Source) -> tuple[int, int]:
     """Returns the number of indexed files of a source and their total size in bytes."""
