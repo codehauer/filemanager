@@ -30,8 +30,9 @@ from filemanager.crawler import index_files
 from filemanager.database import add_source, create_tables, delete_source, get_default_database_path, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
 from filemanager.devfolders import GIT_FOLDER, delete_dev_folder, find_dev_folders
 from filemanager.dvd import DvdConverter, find_dvd_folders, is_handbrake_installed, read_dvd
-from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, FolderContent, FolderItem, IndexSummary, ItemDeletionResult, NtfySettings, RemoteLogin, RemoteProtocol, SearchResult, Source, StoppedError
+from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, FolderContent, FolderGroup, FolderItem, IndexSummary, ItemDeletionResult, NtfySettings, RemoteLogin, RemoteProtocol, SearchResult, Source, StoppedError
 from filemanager.filetypes import OTHER
+from filemanager.folders import delete_duplicate_folders, find_duplicate_folders, get_freeable_bytes
 from filemanager.formatting import format_duration, format_size, plural
 from filemanager.notifications import is_valid_server_url, is_valid_topic, send_index_notification
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
@@ -716,6 +717,7 @@ class DuplicatesScreen(Screen[None]):
         Binding("1", "keep_source(0)", "Keep 1st source"),
         Binding("2", "keep_source(1)", "Keep 2nd source"),
         Binding("a", "keep_same_everywhere", "Same for all groups"),
+        Binding("f", "show_folders", "Identical folders"),
         Binding("c", "clear_selection", "Clear selection"),
         Binding("delete,x", "delete_files", "Delete"),
     ]
@@ -725,8 +727,17 @@ class DuplicatesScreen(Screen[None]):
 
     SAVINGS_BAR_WIDTH = 30
 
-    def __init__(self, database_path: str, connection: Connection, sources: list[Source], groups: list[list[File]]) -> None:
+    TITLE_TEXT = "⧉ Duplicates"
+    NOUN = "file"
+    FULL_SELECTION_TEXT = "all copies selected"
+
+    def __init__(
+        self, database_path: str, connection: Connection, sources: list[Source], groups: list[list[File]],
+        find_conflict: Callable[[], str | None],
+    ) -> None:
+        """find_conflict returns why folders cannot be deleted right now, or None if they can."""
         super().__init__()
+        self._find_conflict = find_conflict
         self._database_path = database_path
         self._connection = connection
         self._selected: set[int | None] = set()
@@ -750,7 +761,7 @@ class DuplicatesScreen(Screen[None]):
             yield ProgressBar(total=None, id="deletion-progress")
 
         with Container(id="duplicates-panel") as panel:
-            panel.border_title = f"⧉ Duplicates {self._scope}"
+            panel.border_title = f"{self.TITLE_TEXT} {self._scope}"
             panel.border_subtitle = self._panel_hint()
 
             tree = Tree[File | None]("Duplicates", id="duplicates")
@@ -797,11 +808,14 @@ class DuplicatesScreen(Screen[None]):
         if cursor_line >= 0:
             self.call_after_refresh(lambda: setattr(tree, "cursor_line", min(cursor_line, tree.last_line)))
 
-        wasted = sum(group[0].size_bytes * (len(group) - 1) for group in self._groups)
+        wasted = self._get_wasted_bytes()
         self.query_one("#stat-groups", StatCard).set_value(str(len(self._groups)))
         self.query_one("#stat-files", StatCard).set_value(str(sum(len(group) for group in self._groups)))
         self.query_one("#stat-wasted", StatCard).set_value(format_size(wasted))
         self.query_one("#savings", Static).update(self._savings_text(wasted))
+
+    def _get_wasted_bytes(self) -> int:
+        return sum(group[0].size_bytes * (len(group) - 1) for group in self._groups)
 
     def _group_label(self, group: list[File]) -> Text:
         size = group[0].size_bytes
@@ -814,7 +828,7 @@ class DuplicatesScreen(Screen[None]):
             (f"{format_size(size * (len(group) - 1))} wasted", "yellow"),
         )
         if self._is_fully_selected(group):
-            label.append("  ⚠ all copies selected", "bold red")
+            label.append(f"  ⚠ {self.FULL_SELECTION_TEXT}", "bold red")
         return label
 
     def _file_label(self, file: File) -> Text:
@@ -862,9 +876,9 @@ class DuplicatesScreen(Screen[None]):
             names = [f"{number} keep {escape(source.name)}" for number, source in enumerate(self._sources.values(), 1)]
             keep = " · ".join([*names, "a same for all"]) + " · "
         if not files:
-            return f"{keep or 'biggest savings first · '}space select · x delete file"
+            return f"{keep or 'biggest savings first · '}space select · x delete {self.NOUN}"
         size = format_size(sum(file.size_bytes for file in files))
-        return f"{plural(len(files), 'file')} selected, {size} · {keep}c clear · x delete selected"
+        return f"{plural(len(files), self.NOUN)} selected, {size} · {keep}c clear · x delete selected"
 
     def _update_hint(self) -> None:
         self.query_one("#duplicates-panel", Container).border_subtitle = self._panel_hint()
@@ -966,7 +980,7 @@ class DuplicatesScreen(Screen[None]):
         if not files:
             node = self._tree().cursor_node
             if node is None or node.data is None:
-                self.notify("Select a file (not a group) to delete it.", severity="warning")
+                self.notify(f"Select a {self.NOUN} (not a group) to delete it.", severity="warning")
                 return
             files = [node.data]
 
@@ -977,12 +991,25 @@ class DuplicatesScreen(Screen[None]):
         def on_answer(confirmed: bool | None) -> None:
             if confirmed:
                 self._deleting = True
-                self.query_one("#deletion-progress", ProgressBar).update(total=len(files), progress=0)
-                self._show_progress(0, len(files))
+                total = self._count_files(files)
+                self.query_one("#deletion-progress", ProgressBar).update(total=total, progress=0)
+                self._show_progress(0, total)
                 self.add_class("-deleting")
                 self._delete_files(files, approved_ids)
 
         self.app.push_screen(self._confirmation(files, lost_groups), on_answer)  # pyright: ignore[reportUnknownMemberType]
+
+    def _count_files(self, files: list[File]) -> int:
+        """Returns how many files the progress counts."""
+        return len(files)
+
+    def _describe_origins(self, files: list[File]) -> str:
+        """Tells how many of the files are in each source, if there are several."""
+        if len(self._sources) == 1:
+            return ""
+        counts = Counter(file.source_id for file in files)
+        origins = [f"{counts[id]:,} from {source.name}" for id, source in self._sources.items() if id is not None and counts[id]]
+        return f" ({', '.join(origins)})"
 
     def _confirmation(self, files: list[File], lost_groups: list[list[File]]) -> ConfirmDeleteScreen:
         if len(files) == 1:
@@ -993,11 +1020,8 @@ class DuplicatesScreen(Screen[None]):
                 warning="This cannot be undone.",
             )
 
-        subject = f"{plural(len(files), 'file')}, {format_size(sum(file.size_bytes for file in files))}"
-        if len(self._sources) > 1:
-            counts = Counter(file.source_id for file in files)
-            origins = [f"{counts[id]:,} from {source.name}" for id, source in self._sources.items() if id is not None and counts[id]]
-            subject += f" ({', '.join(origins)})"
+        size = format_size(sum(file.size_bytes for file in files))
+        subject = f"{plural(len(files), 'file')}, {size}{self._describe_origins(files)}"
         danger = consent = ""
         if lost_groups:
             names = [f"• {Path(group[0].path).name} ({len(group)} copies)" for group in lost_groups[:self.MAX_LISTED_FILES]]
@@ -1061,6 +1085,178 @@ class DuplicatesScreen(Screen[None]):
             )
         if not self._groups:
             self.notify(f"No duplicates left {self._scope}.", title="All clean ✔")
+            self.dismiss(None)
+
+    # Folders
+
+    def action_show_folders(self) -> None:
+        """Lists whole folders that are identical."""
+        if self._deleting:
+            return
+        sources = list(self._sources.values())
+        try:
+            groups = find_duplicate_folders(self._connection, sources)
+        except ValueError as error:
+            self.notify(str(error), severity="error", markup=False)
+            return
+        if not groups:
+            self.notify(f"No identical folders {self._scope}.", markup=False)
+            return
+        screen = DuplicateFoldersScreen(self._database_path, self._connection, sources, groups, self._find_conflict)
+        self.app.push_screen(screen, self._folders_closed)  # pyright: ignore[reportUnknownMemberType]
+
+    def _folders_closed(self, _: None) -> None:
+        # Files in deleted folders are gone.
+        sources = list(self._sources.values())
+        self._groups = (
+            find_file_duplicates(self._connection, sources[0]) if len(sources) == 1
+            else find_cross_source_duplicates(self._connection, sources[0], sources[1])
+        )
+        self._rebuild()
+        if not self._groups:
+            self.dismiss(None)
+
+
+class DuplicateFoldersScreen(DuplicatesScreen, ModalScreen[None]):
+    """
+    Lists groups of identical folders and allows deleting the copies, like DuplicatesScreen does for files.
+
+    Covers the whole screen, but is modal so that the app's keys cannot start indexing while something is deleted.
+    """
+
+    DEFAULT_CSS = """
+    DuplicateFoldersScreen {
+        background: $background;
+    }
+
+    DuplicateFoldersScreen.-deleting #deletion {
+        display: block;
+    }
+
+    DuplicateFoldersScreen.-deleting #savings {
+        display: none;
+    }
+    """
+
+    BINDINGS = [
+        Binding("f", "back", "Back to files"),
+        Binding("h", "toggle_development", "Show or hide dev folders"),
+    ]
+
+    TITLE_TEXT = "🗀 Identical folders"
+    NOUN = "folder"
+    FULL_SELECTION_TEXT = "all copies selected, one will be kept"
+
+    def __init__(
+        self, database_path: str, connection: Connection, sources: list[Source], groups: list[FolderGroup],
+        find_conflict: Callable[[], str | None],
+    ) -> None:
+        super().__init__(database_path, connection, sources, [], find_conflict)
+        self._shows_development = False
+        self._folder_groups: dict[str, FolderGroup] = {}
+        """The groups that are shown, by the hash of their folders."""
+        self._use_groups(groups)
+
+    def _use_groups(self, found: list[FolderGroup]) -> None:
+        self._hidden_count = 0 if self._shows_development else sum(group.is_development for group in found)
+        shown = [group for group in found if self._shows_development or not group.is_development]
+        self._folder_groups = {group.folders[0].hash: group for group in shown}
+        self._groups = [list[File](group.folders) for group in shown]
+
+    def _reload(self) -> None:
+        self._use_groups(find_duplicate_folders(self._connection, list(self._sources.values())))
+        self._rebuild()
+
+    def _get_wasted_bytes(self) -> int:
+        # Groups can overlap, because a folder can have more copies than the one it is in.
+        return get_freeable_bytes(list(self._folder_groups.values()))
+
+    def _group_label(self, group: list[File]) -> Text:
+        label = super()._group_label(group)
+        details = self._folder_groups[group[0].hash]
+        label.append("  ·  ", "dim").append(plural(details.file_count, "file"), "cyan")
+        if details.names_differ:
+            label.append("  ·  names inside differ", "yellow")
+        return label
+
+    def _file_label(self, file: File) -> Text:
+        return super()._file_label(file).append("/", "bold")
+
+    def _panel_hint(self) -> str:
+        hidden = f" · h show {self._hidden_count:,} more with dev folders" if self._hidden_count else ""
+        return super()._panel_hint() + hidden
+
+    def action_toggle_development(self) -> None:
+        if not self._deleting:
+            self._shows_development = not self._shows_development
+            self._reload()
+
+    def action_delete_files(self) -> None:
+        conflict = self._find_conflict()
+        if conflict is not None:
+            self.notify(conflict, severity="warning", markup=False)
+            return
+        super().action_delete_files()
+
+    def _count_files(self, files: list[File]) -> int:
+        return sum(self._folder_groups[folder.hash].file_count for folder in files)
+
+    def _confirmation(self, files: list[File], lost_groups: list[list[File]]) -> ConfirmDeleteScreen:
+        size = format_size(sum(folder.size_bytes for folder in files))
+        file_count = plural(self._count_files(files), "file")
+        notes = ["Each one is compared with its copy on disk first, and the last copy is always kept."]
+        if any(self._folder_groups[folder.hash].names_differ for folder in files):
+            notes.append("⚠ In some of them, files or folders have other names than in the copy. These names will be lost.")
+        return ConfirmDeleteScreen(
+            title="Delete folder" if len(files) == 1 else "Delete selected folders",
+            message="This folder will be deleted with everything in it:" if len(files) == 1
+            else "These folders will be deleted with everything in them:",
+            subject=f"{files[0].path} ({file_count}, {size})" if len(files) == 1
+            else f"{plural(len(files), 'folder')} with {file_count}, {size}{self._describe_origins(files)}",
+            warning="\n".join([*notes, "This cannot be undone."]),
+        )
+
+    @work(thread=True)
+    def _delete_files(self, files: list[File], approved_ids: set[int]) -> None:
+        """Runs in a background thread with its own connection, since reading large folders takes a while."""
+        last_update = 0.0
+
+        def on_progress(done: int, total: int, _: str) -> None:
+            nonlocal last_update
+            now = time.monotonic()
+            if now - last_update >= 0.1:
+                last_update = now
+                self.app.call_from_thread(self._show_progress, done, total)  # pyright: ignore[reportUnknownMemberType]
+
+        chosen = {(folder.source_id, folder.path) for folder in files}
+        try:
+            with closing(connect(self._database_path)) as connection:
+                result = delete_duplicate_folders(connection, list(self._sources.values()), chosen, on_progress)
+        except (ValueError, DatabaseError) as error:
+            result = DeletionResult(kept=[(folder, str(error)) for folder in files])
+        self.app.call_from_thread(self._files_deleted, result)  # pyright: ignore[reportUnknownMemberType]
+
+    def _show_progress(self, done: int, total: int) -> None:
+        self.query_one("#deletion-count", Label).update(f"Comparing and deleting: {done:,} of {plural(total, 'file')}")
+        self.query_one("#deletion-progress", ProgressBar).update(progress=done)
+        self.query_one("#duplicates-panel", Container).border_subtitle = "deleting folders…"
+
+    def _files_deleted(self, result: DeletionResult) -> None:
+        self._deleting = False
+        self.remove_class("-deleting")
+        self._reload()
+        if result.deleted:
+            size = format_size(sum(folder.size_bytes for folder in result.deleted))
+            self.notify(f"Freed {size}", title=f"Deleted {plural(len(result.deleted), 'folder')}", markup=False)
+        if result.kept:
+            folder, reason = result.kept[0]
+            more = f"\n… and {len(result.kept) - 1:,} more" if len(result.kept) > 1 else ""
+            self.notify(
+                f"{folder.path}\n{reason}{more}", title=f"{plural(len(result.kept), 'folder')} not deleted",
+                severity="error", markup=False,
+            )
+        if not self._groups and not self._hidden_count:
+            self.notify(f"No identical folders left {self._scope}.", title="All clean ✔", markup=False)
             self.dismiss(None)
 
 
@@ -2651,8 +2847,15 @@ class FileManagerApp(App[None]):
             self.notify(f"No duplicates found in {source.name}.", title="All clean ✔")
             return
 
+        self._open_duplicates([source], groups)
+
+    def _open_duplicates(self, sources: list[Source], groups: list[list[File]]) -> None:
+        def find_conflict() -> str | None:
+            return next((conflict for conflict in map(self._find_deletion_conflict, sources) if conflict is not None), None)
+
+        screen = DuplicatesScreen(self._database_path, self._connection, sources, groups, find_conflict)
         # Refresh the file counts once the screen is closed, since files may have been deleted there.
-        self.push_screen(DuplicatesScreen(self._database_path, self._connection, [source], groups), lambda _: self.refresh_sources())
+        self.push_screen(screen, lambda _: self.refresh_sources())
 
     # Showing statistics
 
@@ -2874,8 +3077,7 @@ class FileManagerApp(App[None]):
             self.notify(f"{first.name} and {second.name} have no files in common.", title="All clean ✔")
             return
 
-        # Refresh the file counts once the screen is closed, since files may have been deleted there.
-        self.push_screen(DuplicatesScreen(self._database_path, self._connection, [first, second], groups), lambda _: self.refresh_sources())
+        self._open_duplicates([first, second], groups)
 
     # Searching
 

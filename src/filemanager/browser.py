@@ -33,7 +33,7 @@ def join_path(source: Source, folder: str, name: str = "") -> str:
         raise OSError(f"{folder} is not a valid folder.")
     return posixpath.join(source.path, *parts)
 
-def _check_folder(source: Source, folder: str, drive: RemoteDrive | None) -> str:
+def check_folder(source: Source, folder: str, drive: RemoteDrive | None) -> str:
     """Returns the absolute path of a folder. Raises an OSError if it is gone, or if a link leads to somewhere else."""
     path = join_path(source, folder)
     if drive is not None:
@@ -65,7 +65,7 @@ def _is_valid_name(name: str) -> bool:
 
 def list_items(source: Source, folder: str, drive: RemoteDrive | None) -> FolderContent:
     """Lists a folder of a source, folders first. The drive is the connection to the server if the source is remote."""
-    path = _check_folder(source, folder, drive)
+    path = check_folder(source, folder, drive)
     items: list[FolderItem] = []
     unreadable_count = 0
     if drive is not None:
@@ -88,7 +88,7 @@ def show_item(source: Source, folder: str, name: str) -> None:
     """Shows a file of a source on this computer in the desktop's file manager."""
     if source.remote is not None:
         raise OSError("Files on a server have to be downloaded instead.")
-    _check_folder(source, folder, None)
+    check_folder(source, folder, None)
     show_in_file_manager(Path(join_path(source, folder, name)))
 
 def open_download(source: Source, folder: str, name: str) -> tuple[int, Iterator[bytes]]:
@@ -101,7 +101,7 @@ def open_download(source: Source, folder: str, name: str) -> tuple[int, Iterator
         raise OSError("Only files on a server can be downloaded.")
     drive = open_drive(source.remote)
     try:
-        path = posixpath.join(_check_folder(source, folder, drive), name)
+        path = posixpath.join(check_folder(source, folder, drive), name)
         entry = drive.get_entry(join_path(source, folder, name))
         if not entry.is_file:
             raise RemoteError(f"{path} is not a file.")
@@ -185,7 +185,7 @@ def _delete_file(connection: Connection, path: str, remote: RemoteLogin | None, 
             drive.remove_file(path)
         delete_path_from_index(connection, path, remote)
 
-def _check_not_in_use(path: str) -> None:
+def check_not_in_use(path: str) -> None:
     """Raises an OSError if this app itself needs a file or something in a folder on this computer."""
     target = Path(path).parent.resolve() / Path(path).name
     if any(Path(used).resolve().is_relative_to(target) for used in (sys.prefix, get_default_database_path())):
@@ -194,7 +194,7 @@ def _check_not_in_use(path: str) -> None:
 def _delete_item(connection: Connection, source: Source, folder: str, name: str, is_folder: bool, drive: RemoteDrive | None) -> None:
     path = join_path(source, folder, name)
     if drive is None:
-        _check_not_in_use(path)
+        check_not_in_use(path)
         mode = os.lstat(path).st_mode
     else:
         mode = drive.get_entry(path).mode
@@ -215,7 +215,7 @@ def delete_items(
     The items map each name to whether it is a folder, as it was shown to the user. If it is not the same anymore, it is
     kept. Links are deleted, but not what they point to. on_progress is called before each one with the number that are done.
     """
-    _check_folder(source, folder, drive)
+    check_folder(source, folder, drive)
     for name in items:
         if not name:
             raise OSError("A name is missing.")  # Would be the folder itself.

@@ -88,6 +88,27 @@ export interface Duplicates {
   groups: DuplicateGroup[];
 }
 
+/** Identical folders. The folders take the place of the files, and their ids only exist here. */
+export interface FolderGroup extends DuplicateGroup {
+  /** In each of the folders. */
+  file_count: number;
+  names_differ: boolean;
+}
+
+export interface DuplicateFolders {
+  total_bytes: number;
+  freeable_bytes: number;
+  /** How many groups there are with development folders, whether they are included or not. */
+  development_count: number;
+  groups: FolderGroup[];
+}
+
+export interface DeletedFolders {
+  deleted_paths: string[];
+  freed_bytes: number;
+  kept: {path: string; reason: string}[];
+}
+
 export interface DeletedDuplicates {
   deleted_ids: number[];
   /** The files that were not deleted, with the reason. */
@@ -274,6 +295,14 @@ export function duplicatesQuery(sourceIds: number[]) {
   return queryOptions({
     queryKey: ['duplicates', ...sourceIds],
     queryFn: () => request<Duplicates>('GET', `/duplicates?${sourceParameters(sourceIds)}`),
+  });
+}
+
+export function duplicateFoldersQuery(sourceIds: number[], includesDevelopment: boolean) {
+  return queryOptions({
+    queryKey: ['duplicate-folders', ...sourceIds, includesDevelopment],
+    queryFn: () =>
+      request<DuplicateFolders>('GET', `/duplicate-folders?${sourceParameters(sourceIds)}&development=${includesDevelopment}`),
   });
 }
 

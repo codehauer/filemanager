@@ -12,6 +12,33 @@ class File:
     text_content: Optional[str] = None
 
 @dataclass
+class Folder(File):
+    """
+    A folder that has identical copies. Can be listed and selected like a file.
+
+    Its size and hash stand for everything in it, and its id is not one of the index.
+    """
+    file_count: int = 0
+
+@dataclass
+class FolderGroup:
+    """Folders that are identical, except for names."""
+    folders: list[Folder]
+    names_differ: bool
+    """Whether files or folders in them have different names."""
+    is_development: bool
+    """Whether one of them belongs to a development tool, like node_modules, so that deleting it could break something."""
+
+    @property
+    def size_bytes(self) -> int:
+        """The size of each of them."""
+        return self.folders[0].size_bytes
+
+    @property
+    def file_count(self) -> int:
+        return self.folders[0].file_count
+
+@dataclass
 class DeletionResult:
     """What happened to files that should be deleted."""
     deleted: list[File] = field(default_factory=list[File])

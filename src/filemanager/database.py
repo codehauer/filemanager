@@ -156,6 +156,10 @@ def get_file_sizes(connection: Connection, source: Source) -> list[tuple[str, in
     """Returns the path and size in bytes of all indexed files of a source."""
     return connection.execute("SELECT path, size_bytes FROM files WHERE source_id = ?", (source.id,)).fetchall()
 
+def get_file_hashes(connection: Connection, source: Source) -> list[tuple[str, int, str]]:
+    """Returns the path, size and hash of each file in a source."""
+    return connection.execute("SELECT path, size_bytes, hash FROM files WHERE source_id = ?", (source.id,)).fetchall()
+
 def get_file_paths(connection: Connection, source_id: int) -> set[str]:
     """Returns the paths of all indexed files of a source."""
     cursor = connection.execute("SELECT path FROM files WHERE source_id = ?", (source_id,))

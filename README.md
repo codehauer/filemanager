@@ -16,6 +16,7 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 - **Full text search**: search the text of the PDFs and images in a source while typing, with highlighted matches.
 - **Duplicate detection**: files count as duplicates when they have the same size and SHA-256 hash.
 - **Cross source deduplication**: compare two sources to find files that exist in both, and choose for each file, or for all at once, which source keeps its copy.
+- **Identical folders**: find whole folders that have an identical copy, within one source or across two, and delete them at once.
 - **Statistics**: see how many pictures, videos, PDFs, text documents and other file types a source has, and how much space they take.
 - **Development folder cleanup**: find folders like `.venv`, `node_modules` and `.git` in a source and delete them all at once.
 - **DVD conversion**: convert DVD rips (folders with a `VIDEO_TS` folder) to mp4 files and delete the originals.
@@ -157,6 +158,8 @@ These are for the terminal app.
 | `Space` / `Enter` / click | Select or deselect the file |
 | `1` / `2` | Only when comparing: keep the copies of the first or second source in this group, by selecting the others. Press again to undo |
 | `a` | Only when comparing: keep the same source in all groups as in this one |
+| `f` | Switch between duplicate files and identical folders |
+| `h` | Only for folders: show or hide groups with development folders |
 | `c` | Clear the selection |
 | `x` / `Del` | Delete the selected files, or the file under the cursor if none are selected |
 | `Esc` | Back to the sources |
@@ -235,6 +238,9 @@ These are for the terminal app.
 - If you have also mounted a remote drive as a folder, a file in it could be the same one as on the remote source. Files on mounted network drives therefore do not count as copies of remote files when deleting.
 - A Nextcloud can include other drives, like a Storage Box, and shares from other servers. Files in them do not count as copies of files outside of this Nextcloud when deleting, because they could be the same ones. The same applies to local files in a folder that the Nextcloud app synchronizes.
 - Files that are deleted from a Nextcloud usually go to its trash bin, where they can be restored but still take up space.
+- Two folders are identical if they have the same tree of folders and the same number of files, and the files in the same places have the same hashes. The names of files and folders do not matter, but groups in which they differ are marked, because the names in the deleted folder are lost. Only the topmost identical folders are listed. A folder in one of them is only listed too if it has more copies elsewhere.
+- Identical folders are found with the index, which does not contain empty folders, for example. Before a folder is deleted, it is therefore read again completely, together with its copy. It is kept if they are not identical on disk, or if it contains symbolic links or anything that cannot be read. The last copy of a folder is always kept.
+- Groups with development folders like `node_modules` are hidden at first, because deleting one copy can break the project it belongs to.
 - Before a duplicate is deleted, it is compared with the other copies on disk. If one of them is on a remote drive, both are hashed again instead. If no identical copy is left, for example because the index is outdated, the file is kept. This also applies to bulk deletion, except for groups in which you selected all copies and agreed to delete them.
 - Resetting a source removes all of its files from the index, but keeps the source and its settings. Indexing it again then picks up changed files and extracts all text from scratch.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
@@ -281,6 +287,7 @@ src/filemanager/
 ├── filetypes.py      # Sorts files into types by extension
 ├── formatting.py     # Formats sizes, counts and durations
 ├── search.py         # Parses search input, builds text snippets
+├── folders.py        # Finds identical folders and deletes the copies
 ├── tasks.py          # Finds duplicate groups within and across sources, deletes files
 ├── ui.py             # Textual app: screens, dialogs, widgets
 ├── web.py            # Server and API of the web app

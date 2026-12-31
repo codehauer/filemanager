@@ -23,6 +23,7 @@ from filemanager.database import (
 )
 from filemanager.dvd import is_handbrake_installed
 from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, ItemKind, NtfySettings, RemoteLogin, RemoteProtocol, Source
+from filemanager.folders import delete_duplicate_folders, find_duplicate_folders, get_freeable_bytes
 from filemanager.jobs import ConflictError, Jobs, Message, split_path
 from filemanager.notifications import is_valid_server_url, is_valid_topic
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
@@ -146,12 +147,38 @@ class DuplicateSelection(BaseModel):
     approved_ids: list[int] = []
     """The files that may be deleted without leaving a copy, because the user explicitly agreed to it."""
 
+class DuplicateFolderGroup(DuplicateGroup):
+    """The files are the folders here."""
+    file_count: int
+    names_differ: bool
+
+class DuplicateFolders(BaseModel):
+    total_bytes: int
+    """Size of all files in the sources, not only of the duplicates."""
+    freeable_bytes: int
+    development_count: int
+    """How many groups there are with development folders, whether they are included or not."""
+    groups: list[DuplicateFolderGroup]
+
+class ChosenFolder(BaseModel):
+    source_id: int
+    path: str
+
+class DuplicateFolderSelection(BaseModel):
+    source_ids: list[int] = Field(min_length=1, max_length=2)
+    folders: list[ChosenFolder] = Field(min_length=1)
+
 class KeptFile(BaseModel):
     path: str
     reason: str
 
 class DeletedDuplicates(BaseModel):
     deleted_ids: list[int]
+    kept: list[KeptFile]
+
+class DeletedFolders(BaseModel):
+    deleted_paths: list[str]
+    freed_bytes: int
     kept: list[KeptFile]
 
 class TypeStats(BaseModel):
@@ -522,6 +549,60 @@ def delete_selected_duplicates(
     return DeletedDuplicates(
         deleted_ids=[file.id for file in result.deleted if file.id is not None],
         kept=[KeptFile(path=file.path, reason=reason) for file, reason in result.kept],
+    )
+
+@api.get("/duplicate-folders")
+def list_duplicate_folders(
+    source_ids: SourceIds, connection: ConnectionDependency, jobs: JobsDependency, development: bool = False,
+) -> DuplicateFolders:
+    """Lists identical folders within one source or, with two sources, the ones that exist in both. Biggest savings first."""
+    sources = {source_id: find_source(connection, source_id) for source_id in source_ids}
+    for source in sources.values():
+        jobs.check_not_indexing(source)
+    try:
+        found = find_duplicate_folders(connection, list(sources.values()))
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    groups = [group for group in found if development or not group.is_development]
+    return DuplicateFolders(
+        total_bytes=sum(get_source_totals(connection, source)[1] for source in sources.values()),
+        freeable_bytes=get_freeable_bytes(groups),
+        development_count=sum(group.is_development for group in found),
+        groups=[
+            DuplicateFolderGroup(
+                size_bytes=group.size_bytes, file_count=group.file_count, names_differ=group.names_differ,
+                files=[to_file_data(folder, sources[folder.source_id]) for folder in group.folders],
+            )
+            for group in groups
+        ],
+    )
+
+@api.post("/duplicate-folders/delete")
+def delete_selected_folders(
+    data: DuplicateFolderSelection, connection: ConnectionDependency, jobs: JobsDependency
+) -> DeletedFolders:
+    """Deletes folders with everything in them. The last copy in the given sources is always kept."""
+    # The lock keeps indexing and other deletions from starting until this is done.
+    with jobs.lock:
+        sources = {source_id: find_source(connection, source_id) for source_id in data.source_ids}
+        jobs.check_not_deleting_folders()
+        for source in sources.values():
+            jobs.check_no_overlapping_indexing(source)
+            jobs.check_not_converting(source)
+        with jobs.track_deletion(0) as progress:
+            def report(done: int, total: int, name: str) -> None:
+                progress.total = total
+                progress.report(done, name)
+
+            chosen = {(folder.source_id, folder.path) for folder in data.folders}
+            try:
+                result = delete_duplicate_folders(connection, list(sources.values()), chosen, report)
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from error
+    return DeletedFolders(
+        deleted_paths=[folder.path for folder in result.deleted],
+        freed_bytes=sum(folder.size_bytes for folder in result.deleted),
+        kept=[KeptFile(path=folder.path, reason=reason) for folder, reason in result.kept],
     )
 
 @api.post("/files/{file_id}/show", status_code=204)

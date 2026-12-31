@@ -8,17 +8,21 @@ import {HStack} from '@astryxdesign/core/HStack';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
+import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Text} from '@astryxdesign/core/Text';
 import {ToggleButton, ToggleButtonGroup} from '@astryxdesign/core/ToggleButton';
-import {Trash2, X} from 'lucide-react';
+import {File, Folder, Trash2, X} from 'lucide-react';
 import {useMemo, useRef, useState} from 'react';
 
 import {
+  duplicateFoldersQuery,
   duplicatesQuery,
   request,
   sourcesQuery,
   type DeletedDuplicates,
+  type DeletedFolders,
   type DuplicateGroup,
+  type FolderGroup,
   type IndexedFile,
   type Source,
 } from '../api';
@@ -47,8 +51,23 @@ interface Deletion {
 
 const wastedBytes = (group: DuplicateGroup) => group.size_bytes * (group.files.length - 1);
 
-/** Lists the duplicates within one source or, with several sources, the files that exist in all of them. */
+/** Lists the duplicates within one source or, with several sources, what exists in all of them. */
 export function DuplicatesView({sources}: {sources: Source[]}) {
+  const [kind, setKind] = useState('files');
+  return (
+    <>
+      <HStack>
+        <SegmentedControl label="What to compare" size="sm" value={kind} onChange={setKind}>
+          <SegmentedControlItem value="files" label="Files" icon={<Icon icon={File} size="sm" />} />
+          <SegmentedControlItem value="folders" label="Whole folders" icon={<Icon icon={Folder} size="sm" />} />
+        </SegmentedControl>
+      </HStack>
+      {kind === 'files' ? <DuplicateFiles sources={sources} /> : <DuplicateFolders sources={sources} />}
+    </>
+  );
+}
+
+function DuplicateFiles({sources}: {sources: Source[]}) {
   const sourceIds = sources.map(source => source.id);
   const query = duplicatesQuery(sourceIds);
   const {data, error, refetch} = useQuery(query);
@@ -92,6 +111,7 @@ export function DuplicatesView({sources}: {sources: Source[]}) {
       void queryClient.invalidateQueries({queryKey: ['statistics']});
       // The other lists can contain the files too.
       void queryClient.invalidateQueries({queryKey: ['duplicates'], refetchType: 'none'});
+      void queryClient.invalidateQueries({queryKey: ['duplicate-folders']});
     }, 'Could not delete the files');
   }
 
@@ -117,22 +137,9 @@ export function DuplicatesView({sources}: {sources: Source[]}) {
     );
   }
 
-  const wasted = sum(data.groups, wastedBytes);
   return (
     <>
-      <div className="stats">
-        <StatCard label="Groups" value={formatCount(data.groups.length)} />
-        <StatCard label="Duplicate files" value={formatCount(sum(data.groups, group => group.files.length))} />
-        <StatCard label="Could be freed" value={formatSize(wasted)} />
-      </div>
-      <ProgressBar
-        label={`Now ${formatSize(data.total_bytes)} → without duplicates ${formatSize(data.total_bytes - wasted)}`}
-        variant="warning"
-        value={wasted}
-        max={data.total_bytes || 1}
-        hasValueLabel
-        formatValueLabel={(value, max) => `${formatShare(value / max)} saved`}
-      />
+      <Savings label="Duplicate files" groups={data.groups} wasted={sum(data.groups, wastedBytes)} total={data.total_bytes} />
       <DuplicateList groups={data.groups} sources={sources} selection={selection} onSelect={setSelection} onDelete={setAsking} />
       {asking && (
         <ConfirmDialog
@@ -152,6 +159,147 @@ export function DuplicatesView({sources}: {sources: Source[]}) {
       )}
     </>
   );
+}
+
+interface SavingsProps {
+  label: string;
+  groups: DuplicateGroup[];
+  wasted: number;
+  total: number;
+}
+
+function Savings({label, groups, wasted, total}: SavingsProps) {
+  return (
+    <>
+      <div className="stats">
+        <StatCard label="Groups" value={formatCount(groups.length)} />
+        <StatCard label={label} value={formatCount(sum(groups, group => group.files.length))} />
+        <StatCard label="Could be freed" value={formatSize(wasted)} />
+      </div>
+      <ProgressBar
+        label={`Now ${formatSize(total)} → without duplicates ${formatSize(total - wasted)}`}
+        variant="warning"
+        value={wasted}
+        max={total || 1}
+        hasValueLabel
+        formatValueLabel={(value, max) => `${formatShare(value / max)} saved`}
+      />
+    </>
+  );
+}
+
+/** Lists identical folders. Unlike with files, the server always keeps the last copy. */
+function DuplicateFolders({sources}: {sources: Source[]}) {
+  const sourceIds = sources.map(source => source.id);
+  const [showsDevelopment, setShowsDevelopment] = useState(false);
+  const {data, error, refetch} = useQuery(duplicateFoldersQuery(sourceIds, showsDevelopment));
+  const [asking, setAsking] = useState<IndexedFile[]>();
+  const [selection, setSelection] = useState<ReadonlySet<number>>(new Set());
+  const queryClient = useQueryClient();
+  const notify = useNotify();
+  const run = useRun();
+
+  async function deleteFolders(folders: IndexedFile[]) {
+    await run(async () => {
+      const {deleted_paths, freed_bytes, kept} = await request<DeletedFolders>('POST', '/duplicate-folders/delete', {
+        source_ids: sourceIds,
+        folders: folders.map(({source_id, path}) => ({source_id, path})),
+      });
+      if (deleted_paths.length) {
+        notify(`Deleted ${plural(deleted_paths.length, 'folder')}`, `Freed ${formatSize(freed_bytes)}`);
+      }
+      const [first] = kept;
+      if (first) {
+        const more = kept.length > 1 ? `\n… and ${formatCount(kept.length - 1)} more` : '';
+        notify(`${plural(kept.length, 'folder')} not deleted`, `${first.path}\n${first.reason}${more}`, 'error');
+      }
+      setSelection(new Set());
+    }, 'Could not delete the folders');
+    // Something can be gone even after an error. All other pages can contain the files too.
+    void queryClient.invalidateQueries({predicate: query => query.queryKey[0] !== 'activity'});
+  }
+
+  if (error) {
+    return <LoadError title="Could not load the folders" error={error} onRetry={() => void refetch()} />;
+  }
+  if (!data) {
+    return <Working title="Looking for identical folders…" />;
+  }
+
+  const developmentChoice = data.development_count > 0 && (
+    <CheckboxInput
+      label={`Show ${plural(data.development_count, 'group')} with development folders`}
+      description="Like node_modules or .git. Deleting one can break the project it belongs to."
+      value={showsDevelopment}
+      onChange={setShowsDevelopment}
+    />
+  );
+  if (!data.groups.length) {
+    return (
+      <Centered>
+        <EmptyState
+          title="No identical folders"
+          description={
+            sources.length > 1
+              ? `${sources.map(source => source.name).join(' and ')} have no whole folders in common.`
+              : `No folder in ${sources[0]?.name} has an identical copy.`
+          }
+          icon={<Icon icon="success" size="lg" color="success" />}
+        />
+        {developmentChoice}
+      </Centered>
+    );
+  }
+
+  return (
+    <>
+      <Savings label="Identical folders" groups={data.groups} wasted={data.freeable_bytes} total={data.total_bytes} />
+      {developmentChoice}
+      <DuplicateList
+        noun="folder"
+        groups={data.groups}
+        sources={sources}
+        selection={selection}
+        onSelect={setSelection}
+        onDelete={({files}) => setAsking(files)}
+      />
+      {asking && (
+        <ConfirmDialog
+          title={asking.length === 1 ? 'Delete folder' : 'Delete selected folders'}
+          message={`${asking.length === 1 ? 'This folder will be deleted with everything in it' : 'These folders will be deleted with everything in them'}:`}
+          subject={describeFolders(asking, data.groups, sources)}
+          warning={[
+            'Each one is compared with its copy on disk first, and the last copy is always kept.',
+            ...(findGroups(asking, data.groups).some(group => group.names_differ)
+              ? ['In some of them, files or folders have other names than in the copy. These names will be lost.']
+              : []),
+            'This cannot be undone.',
+          ].join('\n')}
+          showsDeletion
+          onClose={() => setAsking(undefined)}
+          onConfirm={() => deleteFolders(asking)}
+        />
+      )}
+    </>
+  );
+}
+
+/** Returns the group of each folder. */
+function findGroups(folders: IndexedFile[], groups: FolderGroup[]): FolderGroup[] {
+  const byId = new Map(groups.flatMap(group => group.files.map(folder => [folder.id, group] as const)));
+  return folders.flatMap(folder => byId.get(folder.id) ?? []);
+}
+
+function describeFolders(folders: IndexedFile[], groups: FolderGroup[], sources: Source[]): string {
+  const found = findGroups(folders, groups);
+  const files = plural(
+    sum(found, group => group.file_count),
+    'file',
+  );
+  const size = formatSize(sum(found, group => group.size_bytes));
+  return folders.length === 1
+    ? `${folders[0]!.path} (${files}, ${size})`
+    : `${plural(folders.length, 'folder')} with ${files}, ${size}${describeOrigin(folders, sources)}`;
 }
 
 /** Tells how many of the files are in each source, if there are several. */
@@ -227,7 +375,9 @@ function KeepChoice({label, prefix, groups, sources, selection, onSelect}: KeepC
 }
 
 interface DuplicateListProps {
-  groups: DuplicateGroup[];
+  /** What the groups consist of. */
+  noun?: 'file' | 'folder';
+  groups: (DuplicateGroup | FolderGroup)[];
   sources: Source[];
   selection: ReadonlySet<number>;
   onSelect: (selection: ReadonlySet<number>) => void;
@@ -235,7 +385,7 @@ interface DuplicateListProps {
 }
 
 /** Only renders the rows that are visible, since there can be many thousands. */
-function DuplicateList({groups, sources, selection, onSelect, onDelete}: DuplicateListProps) {
+function DuplicateList({noun = 'file', groups, sources, selection, onSelect, onDelete}: DuplicateListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const rows = useMemo(
     () => groups.flatMap(group => [{group, file: undefined}, ...group.files.map(file => ({group, file}))]),
@@ -275,8 +425,8 @@ function DuplicateList({groups, sources, selection, onSelect, onDelete}: Duplica
       <div className="panel-bar">
         <Text color={selected.files.length ? undefined : 'secondary'} hasTabularNumbers>
           {selected.files.length
-            ? `${plural(selected.files.length, 'file')} selected, ${formatSize(selected.size)}`
-            : 'Select files to delete several at once'}
+            ? `${plural(selected.files.length, noun)} selected, ${formatSize(selected.size)}`
+            : `Select ${noun}s to delete several at once`}
         </Text>
         <HStack gap={2} wrap="wrap" vAlign="center" style={{marginInlineStart: 'auto'}}>
           {sources.length > 1 && (
@@ -315,7 +465,14 @@ function DuplicateList({groups, sources, selection, onSelect, onDelete}: Duplica
                   <Text weight="semibold">{group.files.length} copies</Text>
                   <Text color="secondary">{formatSize(group.size_bytes)} each</Text>
                   <Text color="secondary">{formatSize(wastedBytes(group))} wasted</Text>
-                  {countSelected(group, selection) === group.files.length && <Badge variant="error" label="All copies selected" />}
+                  {'file_count' in group && <Text color="secondary">{plural(group.file_count, 'file')} in each</Text>}
+                  {'names_differ' in group && group.names_differ && <Badge variant="warning" label="Names inside differ" />}
+                  {countSelected(group, selection) === group.files.length && (
+                    <Badge
+                      variant={noun === 'file' ? 'error' : 'warning'}
+                      label={noun === 'file' ? 'All copies selected' : 'All selected, one will be kept'}
+                    />
+                  )}
                   {sources.length > 1 && (
                     <div style={{marginInlineStart: 'auto'}}>
                       <KeepChoice
@@ -351,7 +508,7 @@ function DuplicateList({groups, sources, selection, onSelect, onDelete}: Duplica
                 <span onClick={event => event.stopPropagation()}>
                   <IconButton
                     label={`Delete ${file.path}`}
-                    tooltip="Delete file"
+                    tooltip={`Delete ${noun}`}
                     size="sm"
                     variant="ghost"
                     icon={<Icon icon={Trash2} size="sm" color="error" />}

@@ -169,7 +169,7 @@ class CopyChecker:
                     continue
                 if not self._has_same_content(file, other):
                     continue
-                problem = self._find_shared_storage(file, other)
+                problem = self.find_shared_storage(file, other)
                 if problem is None:
                     return None
                 reason = problem
@@ -183,7 +183,7 @@ class CopyChecker:
         deleted_path = path.parent.resolve() / path.name
         return Path(other.path).resolve() != deleted_path and filecmp.cmp(path, other.path, shallow=False)
 
-    def _find_shared_storage(self, file: File, other: File) -> str | None:
+    def find_shared_storage(self, file: File, other: File) -> str | None:
         """Returns a reason if two files that seem to be stored in different places could be the same one."""
         remote, other_remote = self.get_remote(file), self.get_remote(other)
         if remote is None or other_remote is None:
