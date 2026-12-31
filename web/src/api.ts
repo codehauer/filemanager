@@ -170,6 +170,25 @@ export interface DevFolders {
   current_path: string;
 }
 
+export interface EmptyFolder {
+  path: string;
+  name: string;
+  parent: string;
+  /** How many folders there are in it, on all levels. They are all empty too. */
+  subfolder_count: number;
+}
+
+export interface EmptyFolders {
+  status: 'idle' | 'searching' | 'ready' | 'failed';
+  folders: EmptyFolder[];
+  error: string;
+}
+
+export interface DeletedEmptyFolders {
+  deleted_paths: string[];
+  kept: {path: string; reason: string}[];
+}
+
 export interface Dvd {
   path: string;
   folder: string;

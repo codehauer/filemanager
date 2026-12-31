@@ -6,6 +6,7 @@ import {ComparePage} from './pages/ComparePage';
 import {DevFoldersPage} from './pages/DevFoldersPage';
 import {DuplicatesPage} from './pages/DuplicatesPage';
 import {DvdsPage} from './pages/DvdsPage';
+import {EmptyFoldersPage} from './pages/EmptyFoldersPage';
 import {FilesPage} from './pages/FilesPage';
 import {SearchPage} from './pages/SearchPage';
 import {SourcePage} from './pages/SourcePage';
@@ -45,6 +46,7 @@ const routeTree = rootRoute.addChildren([
     }),
     createRoute({getParentRoute: () => sourceRoute, path: 'search', component: SearchPage}),
     createRoute({getParentRoute: () => sourceRoute, path: 'dev-folders', component: DevFoldersPage}),
+    createRoute({getParentRoute: () => sourceRoute, path: 'empty-folders', component: EmptyFoldersPage}),
     createRoute({getParentRoute: () => sourceRoute, path: 'dvds', component: DvdsPage}),
   ]),
 ]);

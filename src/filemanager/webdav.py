@@ -450,6 +450,12 @@ class WebDavDrive(RemoteDrive):
         with self._request("DELETE", self._to_url_path(path), path, timeout=LONG_TIMEOUT):
             pass
 
+    def remove_empty_folder(self, path: str) -> None:
+        # Nextcloud would also delete a folder with everything in it.
+        if self.list_folder(path):
+            raise RemoteError(f"{path} is not empty.")
+        self.remove_folder(path)
+
     # Hashing
 
     def check_hashing(self, folder: str) -> None:

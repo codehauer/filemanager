@@ -8,7 +8,7 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {Tab, TabList} from '@astryxdesign/core/TabList';
 import {Text} from '@astryxdesign/core/Text';
 import {VStack} from '@astryxdesign/core/VStack';
-import {ChartPie, Copy, Disc3, FolderCode, FolderOpen, GitCompare, LayoutGrid, RefreshCw, Search} from 'lucide-react';
+import {ChartPie, Copy, Disc3, FolderCode, FolderMinus, FolderOpen, GitCompare, LayoutGrid, RefreshCw, Search} from 'lucide-react';
 import {createContext, useContext, type ReactNode} from 'react';
 
 import {sourcesQuery, useIndexProgress, type Source} from '../api';
@@ -23,6 +23,7 @@ const TABS = [
   ['compare', 'Compare', GitCompare],
   ['search', 'Search', Search],
   ['dev-folders', 'Dev folders', FolderCode],
+  ['empty-folders', 'Empty folders', FolderMinus],
   ['dvds', 'DVDs', Disc3],
 ] as const;
 

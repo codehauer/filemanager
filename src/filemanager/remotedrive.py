@@ -106,6 +106,10 @@ class RemoteDrive(ABC):
         """Deletes a folder with everything in it. Symbolic links are deleted, but not what they point to."""
 
     @abstractmethod
+    def remove_empty_folder(self, path: str) -> None:
+        """Deletes a folder, or raises an OSError if there is anything in it."""
+
+    @abstractmethod
     def check_hashing(self, folder: str) -> None:
         """Raises a RemoteError if the server cannot hash files."""
 

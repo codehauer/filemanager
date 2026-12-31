@@ -19,6 +19,7 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 - **Identical folders**: find whole folders that have an identical copy, within one source or across two, and delete them at once.
 - **Statistics**: see how many pictures, videos, PDFs, text documents and other file types a source has, and how much space they take.
 - **Development folder cleanup**: find folders like `.venv`, `node_modules` and `.git` in a source and delete them all at once.
+- **Empty folder cleanup**: find folders that contain no files, not even in their subfolders, and delete them all at once.
 - **DVD conversion**: convert DVD rips (folders with a `VIDEO_TS` folder) to mp4 files and delete the originals.
 - **Phone notifications**: get a push notification through [ntfy](https://ntfy.sh) when indexing finishes.
 - **Bulk deletion**: select copies in several duplicate groups and delete them together. If every copy in a group is selected, you are warned and have to agree to it explicitly. A progress bar shows how many files are done.
@@ -151,6 +152,7 @@ These steps are for the terminal app. In the web app, all actions are buttons: c
 9. Press `v` to find the DVDs in the selected source. Deselect the ones to keep as they are, then press `c` to convert the rest. The progress appears at the bottom of the main screen. Press `v` again to stop.
 
 10. Press `b` to browse the files and folders in the selected source. Press `Enter` to open a folder and `Backspace` to go up. Press `x` to delete what is under the cursor, or select several with `Space` first.
+11. Press `e` to find the empty folders in the selected source. All of them are selected at first; deselect the ones to keep, then press `x` to delete the rest.
 
 ### Remote drives
 
@@ -201,6 +203,7 @@ These are for the terminal app.
 | `t` | Show the file types in the selected source |
 | `s` / `/` | Search the text of the files in the selected source |
 | `f` | Find and delete development folders in the selected source |
+| `e` | Find and delete empty folders in the selected source |
 | `v` | Convert the DVDs in the selected source, or stop converting |
 | `o` | Turn OCR on or off for the selected source |
 | `r` | Reset the index of the selected source |
@@ -248,6 +251,15 @@ These are for the terminal app.
 | --- | --- |
 | `Space` / `Enter` | Select or deselect the folder |
 | `t` | Select or deselect all folders of the same type |
+| `a` | Select or deselect all folders |
+| `x` / `Del` | Delete the selected folders |
+| `Esc` | Back to the sources |
+
+**Empty folders**
+
+| Key | Action |
+| --- | --- |
+| `Space` / `Enter` | Select or deselect the folder |
 | `a` | Select or deselect all folders |
 | `x` / `Del` | Delete the selected folders |
 | `Esc` | Back to the sources |
@@ -311,6 +323,9 @@ These are for the terminal app.
 - Other hidden folders are not searched for development folders, because installed programs like `~/.nvm` keep their own there. Symbolic links and the environment filemanager itself runs in are left out too.
 - On SSH servers, development folders are deleted with `rm` on the server. Folders whose path has spaces or special characters are deleted file by file over SFTP, because restricted shells could misunderstand such a path.
 - Deleting development folders removes them from disk **and** their files from the index of all sources. This cannot be undone. Most of them can be created again by their tools, but deleting `.git` loses the history of the repository, including commits that were never pushed.
+- A folder is empty if there is nothing in it, or only folders that are empty themselves. Only the topmost empty folders are listed, and they are deleted with the empty folders in them. Every file counts as content, including hidden ones like `.DS_Store`, and so do symbolic links and folders that cannot be read. The source folder itself is never deleted.
+- Empty folders are searched on disk, so the source does not have to be indexed. Hidden folders and development folders are only listed if they are empty as a whole. Empty folders inside of others, like `.git`, are left out, because programs can need them.
+- Before an empty folder is deleted, it is checked again, and kept if there is anything in it by now.
 - DVDs are converted one at a time with HandBrake, to H.264 video at quality 20. All audio tracks, subtitles and chapters are kept. AC3, AAC and MP3 audio is copied, other formats are converted to AAC. Not all players show the subtitles, since they are stored as pictures.
 - Only the longest title of a DVD is converted, unless you switch it to all titles. The others, like extras, are lost when the folder is deleted. Titles shorter than 10 seconds are always ignored.
 - `Film/VIDEO_TS` becomes `Film.mp4` next to the `Film` folder, which is deleted. If `Film` contains other files too, or is the source folder itself, it is kept with the mp4 inside, and only the DVD files are deleted. With several titles, the files are called `Film - Title 1.mp4` and so on. Existing files are never overwritten.
@@ -339,6 +354,7 @@ src/filemanager/
 ├── remotelog.py      # Remembers what was run on servers, for the SSH console
 ├── browser.py       # Lists and deletes the files and folders of a source
 ├── devfolders.py     # Finds and deletes development folders like node_modules
+├── emptyfolders.py   # Finds and deletes empty folders
 ├── dvd.py            # Finds DVD folders and converts them to mp4 with HandBrake
 ├── ocr.py            # Reads text from images with PaddleOCR
 ├── pdf.py            # Extracts text from PDFs with pypdfium2

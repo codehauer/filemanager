@@ -27,6 +27,7 @@ from filemanager.database import (
     save_password_hash, search_files, set_source_ocr,
 )
 from filemanager.dvd import is_handbrake_installed
+from filemanager.emptyfolders import delete_empty_folders
 from filemanager.entities import DEFAULT_NTFY_SERVER, Dvd, File, ItemKind, NtfySettings, RemoteLogin, RemoteProtocol, Source
 from filemanager.folders import delete_duplicate_folders, find_duplicate_folders, get_freeable_bytes
 from filemanager.jobs import ConflictError, Jobs, Message, split_path
@@ -276,6 +277,24 @@ class DevFolders(BaseModel):
 
 class DevFolderSelection(BaseModel):
     paths: list[str]
+
+class EmptyFolderData(BaseModel):
+    path: str
+    name: str
+    parent: str
+    subfolder_count: int
+
+class EmptyFolders(BaseModel):
+    status: Literal["idle", "searching", "ready", "failed"]
+    folders: list[EmptyFolderData] = []
+    error: str = ""
+
+class EmptyFolderSelection(BaseModel):
+    paths: list[str] = Field(min_length=1)
+
+class DeletedEmptyFolders(BaseModel):
+    deleted_paths: list[str]
+    kept: list[KeptFile]
 
 class DvdData(BaseModel):
     path: str
@@ -755,6 +774,52 @@ def list_dev_folders(source_id: int, jobs: JobsDependency) -> DevFolders:
 @api.post("/sources/{source_id}/dev-folders/delete", status_code=202)
 def delete_dev_folders(source_id: int, data: DevFolderSelection, connection: ConnectionDependency, jobs: JobsDependency) -> None:
     jobs.delete_dev_folders(find_source(connection, source_id), set(data.paths))
+
+# Empty folders
+
+@api.post("/sources/{source_id}/empty-folders/search", status_code=202)
+def search_empty_folders(source_id: int, connection: ConnectionDependency, jobs: JobsDependency) -> None:
+    jobs.search_empty_folders(find_source(connection, source_id))
+
+@api.get("/sources/{source_id}/empty-folders")
+def list_empty_folders(source_id: int, jobs: JobsDependency) -> EmptyFolders:
+    job = jobs.empty_folders.get(source_id)
+    if job is None:
+        return EmptyFolders(status="idle")
+    # Read before the folders, which are always complete once the status says so.
+    status = job.status
+    folders: list[EmptyFolderData] = []
+    for folder in job.folders if status == "ready" else []:
+        parent, name = split_path(folder.path, job.source)
+        folders.append(EmptyFolderData(path=folder.path, name=name, parent=parent, subfolder_count=folder.subfolder_count))
+    return EmptyFolders(status=status, folders=folders, error=job.error)
+
+@api.post("/sources/{source_id}/empty-folders/delete")
+def delete_selected_empty_folders(
+    source_id: int, data: EmptyFolderSelection, connection: ConnectionDependency, jobs: JobsDependency
+) -> DeletedEmptyFolders:
+    """Deletes folders that were found before. Each one is checked again, and kept if it is not empty anymore."""
+    # The lock keeps indexing and other deletions from starting until this is done.
+    with jobs.lock:
+        source = find_source(connection, source_id)
+        jobs.check_not_deleting_folders()
+        jobs.check_no_overlapping_indexing(source)
+        jobs.check_not_converting(source)
+        job = jobs.empty_folders.get(source_id)
+        if job is None or job.status != "ready":
+            raise ConflictError("The empty folders have to be searched first.")
+        paths = set(data.paths)
+        folders = [folder for folder in job.folders if folder.path in paths]
+        if len(folders) != len(paths):
+            raise ConflictError("The list of folders is outdated, search again.")
+        with jobs.track_deletion(len(folders)) as progress:
+            result = delete_empty_folders(source, folders, progress.report)
+        gone = {folder.path for folder in result.deleted}
+        job.folders = [folder for folder in job.folders if folder.path not in gone]
+    return DeletedEmptyFolders(
+        deleted_paths=[folder.path for folder in result.deleted],
+        kept=[KeptFile(path=folder.path, reason=reason) for folder, reason in result.failed],
+    )
 
 # DVDs
 

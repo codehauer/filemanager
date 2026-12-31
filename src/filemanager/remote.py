@@ -640,8 +640,11 @@ class SshDrive(RemoteDrive):
                     pass  # Raises the errors.
         # Every folder was found after the one it is in, so this deletes the inner ones first.
         for folder in reversed(folders):
-            with self._sftp("rmdir", folder) as sftp:
-                sftp.rmdir(folder)
+            self.remove_empty_folder(folder)
+
+    def remove_empty_folder(self, path: str) -> None:
+        with self._sftp("rmdir", path) as sftp:
+            sftp.rmdir(path)
 
 def _read_lines(channel: paramiko.Channel, errors: bytearray, stopped: Event | None) -> Iterator[bytes]:
     """Reads the output of a command as it arrives. Its error output is added to errors."""

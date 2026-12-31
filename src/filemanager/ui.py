@@ -30,7 +30,8 @@ from filemanager.crawler import index_files
 from filemanager.database import add_source, create_tables, delete_source, get_default_database_path, get_files, get_ntfy_settings, get_source_totals, get_sources, has_text, reset_source, save_ntfy_settings, search_files, set_source_ocr
 from filemanager.devfolders import GIT_FOLDER, delete_dev_folder, find_dev_folders
 from filemanager.dvd import DvdConverter, find_dvd_folders, is_handbrake_installed, read_dvd
-from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, File, FileTypeStats, FolderContent, FolderGroup, FolderItem, IndexSummary, ItemDeletionResult, NtfySettings, RemoteLogin, RemoteProtocol, SearchResult, Source, StoppedError
+from filemanager.emptyfolders import delete_empty_folders, find_empty_folders
+from filemanager.entities import DEFAULT_NTFY_SERVER, DeletionResult, DevFolder, Dvd, EmptyFolder, EmptyFolderDeletionResult, File, FileTypeStats, FolderContent, FolderGroup, FolderItem, IndexSummary, ItemDeletionResult, NtfySettings, RemoteLogin, RemoteProtocol, SearchResult, Source, StoppedError
 from filemanager.filetypes import OTHER
 from filemanager.folders import delete_duplicate_folders, find_duplicate_folders, get_freeable_bytes
 from filemanager.formatting import format_duration, format_size, plural
@@ -1595,6 +1596,223 @@ class DevFoldersScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
+class EmptyFoldersScreen(ModalScreen[None]):
+    """
+    Lists the empty folders of a source and deletes the selected ones at once.
+
+    Covers the whole screen, but is modal so that the app's keys cannot start indexing while folders are deleted.
+    """
+
+    DEFAULT_CSS = """
+    EmptyFoldersScreen {
+        background: $background;
+    }
+
+    EmptyFoldersScreen #stats {
+        height: auto;
+        margin: 1 1 0 1;
+    }
+
+    #folders-panel {
+        height: 1fr;
+        margin: 1 2;
+        border: round $primary;
+        border-title-color: $accent;
+        border-title-style: bold;
+        border-subtitle-color: $text-muted;
+    }
+
+    #folders {
+        height: 1fr;
+        border: none;
+        background: transparent;
+    }
+
+    #folders-message {
+        width: 1fr;
+        height: 1fr;
+        content-align: center middle;
+        text-align: center;
+        color: $text-muted;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "back", "Back"),
+        Binding("a", "toggle_all", "All / none"),
+        Binding("x,delete", "delete_folders", "Delete selected"),
+    ]
+
+    def __init__(self, source: Source) -> None:
+        super().__init__()
+        self._stopped = Event()
+        self._source = source
+        self._folders: list[EmptyFolder] = []
+        self._busy = True
+        """Whether folders are being searched or deleted."""
+        self._deleting = False
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        with Horizontal(id="stats"):
+            yield StatCard("Folders selected", id="stat-folders")
+            yield StatCard("Empty folders in them", id="stat-subfolders")
+        with Container(id="folders-panel") as panel:
+            panel.border_title = Text(f"⌦ Empty folders in {self._source.name}")
+            panel.border_subtitle = "space select · a all · x delete selected"
+            yield SelectionList[int](id="folders")
+            yield Static(id="folders-message", markup=False)
+        yield Footer()
+
+    def on_unmount(self) -> None:
+        self._stopped.set()
+
+    def on_mount(self) -> None:
+        self.sub_title = f"Empty folders in {self._source.name}"
+        self._show_message("Searching for empty folders…")
+        self._find_folders()
+
+    def _list(self) -> SelectionList[int]:
+        return cast(SelectionList[int], self.query_one("#folders", SelectionList))
+
+    def _show_message(self, message: str) -> None:
+        """Shows a message instead of the list."""
+        self._list().display = False
+        label = self.query_one("#folders-message", Static)
+        label.update(message)
+        label.display = True
+
+    # Searching
+
+    @work(thread=True)
+    def _find_folders(self) -> None:
+        worker = cast(Worker[None], get_current_worker())
+        folders: list[EmptyFolder] = []
+        error: OSError | None = None
+        try:
+            folders = find_empty_folders(self._source, self._stopped)
+        except StoppedError:
+            return
+        except OSError as caught:
+            error = caught
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._folders_found, folders, error)  # pyright: ignore[reportUnknownMemberType]
+
+    def _folders_found(self, folders: list[EmptyFolder], error: OSError | None) -> None:
+        self._busy = False
+        if error is not None:
+            self.notify(str(error), title="Could not search for folders", severity="error", markup=False)
+            self.dismiss(None)
+            return
+        self._show_folders(folders, is_selected=True)
+
+    def _show_folders(self, folders: list[EmptyFolder], is_selected: bool) -> None:
+        self._folders = folders
+        folder_list = self._list()
+        folder_list.clear_options()
+        folder_list.add_options([
+            Selection(self._folder_label(folder), index, is_selected) for index, folder in enumerate(folders)
+        ])
+        self._update_stats()
+
+        if not folders:
+            self._show_message("No empty folders found.")
+            return
+        self.query_one("#folders-message", Static).display = False
+        folder_list.display = True
+        folder_list.highlighted = 0
+        folder_list.focus()
+
+    def _folder_label(self, folder: EmptyFolder) -> Text:
+        path = str(Path(folder.path).relative_to(self._source.path))
+        # Line breaks and control characters in a name would break the layout.
+        shown = "".join(char if char.isprintable() else "�" for char in path)
+        count = f"  with {plural(folder.subfolder_count, 'empty folder')} in it" if folder.subfolder_count else ""
+        return Text.assemble((f"{shown}/", "bold"), (count, "dim"))
+
+    # Selecting
+
+    def _selected(self) -> list[EmptyFolder]:
+        return [self._folders[index] for index in sorted(self._list().selected)]
+
+    @on(SelectionList.SelectedChanged, "#folders")
+    def _update_stats(self) -> None:
+        selected = self._selected()
+        self.query_one("#stat-folders", StatCard).set_value(f"{len(selected):,} of {len(self._folders):,}")
+        self.query_one("#stat-subfolders", StatCard).set_value(f"{sum(folder.subfolder_count for folder in selected):,}")
+
+    def action_toggle_all(self) -> None:
+        if self._busy:
+            return
+        folder_list = self._list()
+        if len(folder_list.selected) == len(self._folders):
+            folder_list.deselect_all()
+        else:
+            folder_list.select_all()
+
+    # Deleting
+
+    def action_delete_folders(self) -> None:
+        if self._busy:
+            return
+        selected = self._selected()
+        if not selected:
+            self.notify("Select at least one folder to delete.", severity="warning")
+            return
+
+        def on_answer(confirmed: bool | None) -> None:
+            if confirmed:
+                self._busy = self._deleting = True
+                self._show_message("Deleting…")
+                self._delete_folders(selected)
+
+        subfolder_count = sum(folder.subfolder_count for folder in selected)
+        contained = f", with {plural(subfolder_count, 'empty folder')} in them" if subfolder_count else ""
+        dialog = ConfirmDeleteScreen(
+            title="Delete empty folders",
+            message=f"These will be deleted from {'disk' if self._source.remote is None else 'the server'}:",
+            subject=f"{plural(len(selected), 'folder')}{contained}\n{self._source.location}",
+            warning="Folders that are not empty anymore are kept. This cannot be undone.",
+        )
+        self.app.push_screen(dialog, on_answer)  # pyright: ignore[reportUnknownMemberType]
+
+    @work(thread=True)
+    def _delete_folders(self, folders: list[EmptyFolder]) -> None:
+        worker = cast(Worker[None], get_current_worker())
+
+        def on_progress(done: int, name: str) -> None:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(  # pyright: ignore[reportUnknownMemberType]
+                    self._show_message, f"Deleting folder {done + 1:,} of {len(folders):,}…\n\n{name}"
+                )
+
+        result = delete_empty_folders(self._source, folders, on_progress, self._stopped)
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._folders_deleted, result)  # pyright: ignore[reportUnknownMemberType]
+
+    def _folders_deleted(self, result: EmptyFolderDeletionResult) -> None:
+        self._busy = self._deleting = False
+        if result.deleted:
+            self.notify("", title=f"Deleted {plural(len(result.deleted), 'empty folder')}")
+        if result.failed:
+            more = f"\n… and {len(result.failed) - 1:,} more" if len(result.failed) > 1 else ""
+            self.notify(result.failed[0][1] + more, title="Could not delete everything", severity="error", markup=False)
+
+        # Folders that could not be deleted stay listed, but have to be selected again.
+        gone = {folder.path for folder in result.deleted}
+        remaining = [folder for folder in self._folders if folder.path not in gone]
+        if remaining:
+            self._show_folders(remaining, is_selected=False)
+        else:
+            self.dismiss(None)
+
+    def action_back(self) -> None:
+        if self._deleting:
+            self.notify("Folders are still being deleted.", severity="warning")
+            return
+        self.dismiss(None)
+
+
 class FilesScreen(ModalScreen[None]):
     """
     Browses the files and folders of a source as they are on disk right now, and deletes them.
@@ -2455,6 +2673,7 @@ class FileManagerApp(App[None]):
         Binding("t", "show_statistics", "Statistics"),
         Binding("s,slash", "search", "Search"),
         Binding("f", "show_dev_folders", "Dev folders"),
+        Binding("e", "show_empty_folders", "Empty folders"),
         Binding("v", "convert_dvds", "Convert DVDs"),
         Binding("o", "toggle_ocr", "OCR on/off"),
         Binding("r", "reset_source", "Reset index"),
@@ -2489,7 +2708,7 @@ class FileManagerApp(App[None]):
 
         with Container(id="sources-panel") as panel:
             panel.border_title = "▤ Sources"
-            panel.border_subtitle = "a add · i index · d duplicates · c compare · b files · t statistics · s search · f dev folders · v DVDs · o OCR · r reset · x delete · , settings · l server console"
+            panel.border_subtitle = "a add · i index · d duplicates · c compare · b files · t statistics · s search · f dev folders · e empty folders · v DVDs · o OCR · r reset · x delete · , settings · l server console"
             yield DataTable[Text](id="sources", cursor_type="row", zebra_stripes=True)
             yield Static(
                 Text.assemble(
@@ -2933,6 +3152,19 @@ class FileManagerApp(App[None]):
 
         # Refresh the file counts once the screen is closed, since files may have been deleted there.
         self.push_screen(DevFoldersScreen(self._database_path, source), lambda _: self.refresh_sources())
+
+    # Deleting empty folders
+
+    def action_show_empty_folders(self) -> None:
+        source = self._selected_source()
+        if source is None:
+            self.notify("Add or select a source first.", severity="warning")
+            return
+        conflict = self._find_deletion_conflict(source)
+        if conflict is not None:
+            self.notify(conflict, severity="warning", markup=False)
+            return
+        self.push_screen(EmptyFoldersScreen(source))
 
     # Converting DVDs
 

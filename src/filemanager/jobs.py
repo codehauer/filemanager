@@ -15,7 +15,8 @@ from filemanager.crawler import index_files
 from filemanager.database import get_ntfy_settings, get_source_totals
 from filemanager.devfolders import delete_dev_folder, find_dev_folders
 from filemanager.dvd import DvdConverter, find_dvd_folders, read_dvd
-from filemanager.entities import DevFolder, Dvd, Source, StoppedError
+from filemanager.emptyfolders import find_empty_folders
+from filemanager.entities import DevFolder, Dvd, EmptyFolder, Source, StoppedError
 from filemanager.formatting import format_size, plural
 from filemanager.notifications import send_index_notification
 from filemanager.remote import RemoteDrives
@@ -63,6 +64,14 @@ class DevFolderJob:
     cancelled: Event = field(default_factory=Event)
 
 @dataclass
+class EmptyFolderJob:
+    source: Source
+    status: Literal["searching", "ready", "failed"] = "searching"
+    folders: list[EmptyFolder] = field(default_factory=list[EmptyFolder])
+    error: str = ""
+    cancelled: Event = field(default_factory=Event)
+
+@dataclass
 class DvdJob:
     source: Source
     status: Literal["searching", "ready", "failed"] = "searching"
@@ -85,6 +94,7 @@ class Jobs:
         self.lock = RLock()
         self.indexing: dict[int, IndexJob] = {}
         self.dev_folders: dict[int, DevFolderJob] = {}
+        self.empty_folders: dict[int, EmptyFolderJob] = {}
         self.dvds: dict[int, DvdJob] = {}
         self.converter: DvdConverter | None = None
         self.deletion: Deletion | None = None
@@ -112,7 +122,7 @@ class Jobs:
     def shut_down(self) -> None:
         """Stops all work. Waits until no file is being changed anymore, so nothing is left half done."""
         self._stopped.set()
-        for job in [*self.dev_folders.values(), *self.dvds.values()]:
+        for job in [*self.dev_folders.values(), *self.empty_folders.values(), *self.dvds.values()]:
             job.cancelled.set()
         converter = self.converter
         if converter is not None:
@@ -294,6 +304,28 @@ class Jobs:
         if errors:
             more = f" … and {len(errors) - 1:,} more" if len(errors) > 1 else ""
             self.notify("Could not delete everything", errors[0] + more, "error")
+
+    # Empty folders
+
+    def search_empty_folders(self, source: Source) -> None:
+        assert source.id is not None
+        with self.lock:
+            previous = self.empty_folders.get(source.id)
+            if previous is not None:
+                previous.cancelled.set()
+            job = self.empty_folders[source.id] = EmptyFolderJob(source)
+        self._start(lambda: self._search_empty_folders(job))
+
+    def _search_empty_folders(self, job: EmptyFolderJob) -> None:
+        try:
+            job.folders = find_empty_folders(job.source, job.cancelled)
+        except StoppedError:
+            return
+        except OSError as error:
+            job.error = str(error)
+            job.status = "failed"
+            return
+        job.status = "ready"
 
     # DVDs
 

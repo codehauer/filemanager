@@ -103,6 +103,19 @@ class DevFolder:
     file_count: int
     size_bytes: int
 
+@dataclass
+class EmptyFolder:
+    """A folder on disk that contains nothing, or only other empty folders."""
+    path: str
+    subfolder_count: int
+    """How many folders there are in it, on all levels."""
+
+@dataclass
+class EmptyFolderDeletionResult:
+    deleted: list[EmptyFolder] = field(default_factory=list[EmptyFolder])
+    failed: list[tuple[EmptyFolder, str]] = field(default_factory=list[tuple[EmptyFolder, str]])
+    """The ones that were not deleted, or only partly, each with the reason."""
+
 ItemKind = Literal["folder", "file", "link", "other"]
 """What something in a folder is. Symbolic links are not followed, and others are for example sockets."""
 
