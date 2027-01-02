@@ -1,4 +1,5 @@
 import {useQuery, useQueryClient} from '@tanstack/react-query';
+import {useRouter} from '@tanstack/react-router';
 import {useVirtualizer} from '@tanstack/react-virtual';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
@@ -11,7 +12,7 @@ import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Text} from '@astryxdesign/core/Text';
 import {ToggleButton, ToggleButtonGroup} from '@astryxdesign/core/ToggleButton';
-import {File, Folder, Trash2, X} from 'lucide-react';
+import {Eye, File, Folder, FolderOpen, Trash2, X} from 'lucide-react';
 import {useMemo, useRef, useState} from 'react';
 
 import {
@@ -22,12 +23,14 @@ import {
   type DeletedDuplicates,
   type DeletedFolders,
   type DuplicateGroup,
+  type FileLocation,
   type FolderGroup,
   type IndexedFile,
   type Source,
 } from '../api';
 import {Centered, ConfirmDialog, FilePath, LoadError, StatCard, useNotify, useRun, Working} from '../components';
 import {formatCount, formatShare, formatSize, plural, sum} from '../format';
+import {PreviewDialog} from '../preview';
 import {RequiresIndex, useSource} from './SourcePage';
 
 export function DuplicatesPage() {
@@ -387,6 +390,8 @@ interface DuplicateListProps {
 /** Only renders the rows that are visible, since there can be many thousands. */
 function DuplicateList({noun = 'file', groups, sources, selection, onSelect, onDelete}: DuplicateListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const router = useRouter();
+  const [previewed, setPreviewed] = useState<FileLocation>();
   const rows = useMemo(
     () => groups.flatMap(group => [{group, file: undefined}, ...group.files.map(file => ({group, file}))]),
     [groups],
@@ -418,6 +423,15 @@ function DuplicateList({noun = 'file', groups, sources, selection, onSelect, onD
       changed.add(file.id);
     }
     onSelect(changed);
+  }
+
+  /** The page that lists what is in a folder. */
+  function getFolderUrl({source_id, folder, name}: IndexedFile): string {
+    return router.buildLocation({
+      to: '/sources/$sourceId/files',
+      params: {sourceId: String(source_id)},
+      search: {folder: folder ? `${folder}/${name}` : name},
+    }).href;
   }
 
   return (
@@ -505,7 +519,29 @@ function DuplicateList({noun = 'file', groups, sources, selection, onSelect, onD
                 <div className="grow">
                   <FilePath {...file} />
                 </div>
-                <span onClick={event => event.stopPropagation()}>
+                <span className="row-buttons" onClick={event => event.stopPropagation()}>
+                  {noun === 'file' ? (
+                    <IconButton
+                      label={`Preview ${file.path}`}
+                      tooltip="Preview"
+                      size="sm"
+                      variant="ghost"
+                      icon={<Icon icon={Eye} size="sm" />}
+                      onClick={() => setPreviewed(file)}
+                    />
+                  ) : (
+                    // In a new tab, because the selection would be lost in this one.
+                    <IconButton
+                      label={`Browse ${file.path} in a new tab`}
+                      tooltip="Browse folder in new tab"
+                      size="sm"
+                      variant="ghost"
+                      icon={<Icon icon={FolderOpen} size="sm" />}
+                      as="a"
+                      href={getFolderUrl(file)}
+                      target="_blank"
+                    />
+                  )}
                   <IconButton
                     label={`Delete ${file.path}`}
                     tooltip={`Delete ${noun}`}
@@ -520,6 +556,7 @@ function DuplicateList({noun = 'file', groups, sources, selection, onSelect, onD
           })}
         </div>
       </div>
+      {previewed && <PreviewDialog file={previewed} files={groups.flatMap(group => group.files)} onChange={setPreviewed} />}
     </div>
   );
 }

@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, closing, suppress
 from ipaddress import ip_address
 import os
 from pathlib import Path
+import re
 from socket import gethostname
 from sqlite3 import Connection, Error as DatabaseError, connect
 import sys
@@ -36,6 +37,7 @@ from filemanager.login import (
 )
 from filemanager.notifications import is_valid_server_url, is_valid_topic
 from filemanager.ocr import OCR_MISSING_MESSAGE, is_ocr_installed
+from filemanager.preview import PreviewKind, find_local_file, get_media_type, read_preview
 from filemanager.remote import RemoteDrives, UnknownHostKeyError, check_remote_folder, clean_host, forget_unused_password
 from filemanager.remotedrive import RemoteError
 from filemanager.remotelog import remote_log
@@ -55,6 +57,10 @@ REQUIRED_HEADER = "X-Filemanager"
 SESSION_COOKIE = "filemanager_session"
 # The only part of the API that can be used without being logged in.
 SESSION_PATH = "/api/session"
+# An SVG image that is opened in a tab of its own could run scripts, which must not be able to use the API.
+SVG_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'none'"
+# Browsers show PDFs with a viewer that keeps them away from the page, but has to be in a frame.
+PDF_POLICY = "frame-ancestors 'self'"
 # If one of them is there, the request came through a proxy, so probably from another computer.
 PROXY_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP")
 PASSWORD_MISSING_MESSAGE = "The web app needs a password before other computers can use it. Set one with: filemanager --set-password"
@@ -239,6 +245,14 @@ class ItemData(BaseModel):
 class FolderItems(BaseModel):
     items: list[ItemData]
     unreadable_count: int
+
+class PreviewData(BaseModel):
+    kind: PreviewKind
+    size_bytes: int
+    modified: float
+    text: str
+    """Only for texts. Everything else has to be loaded separately."""
+    is_truncated: bool
 
 class ChosenItem(BaseModel):
     name: str = Field(min_length=1)
@@ -725,6 +739,77 @@ def download_folder_item(
     headers = {"Content-Length": str(size), "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}"}
     return StreamingResponse(parts, media_type="application/octet-stream", headers=headers)
 
+@api.get("/sources/{source_id}/files/preview")
+def preview_file(
+    source_id: int, connection: ConnectionDependency, jobs: JobsDependency, name: Annotated[str, Query(min_length=1)],
+    folder: str = "",
+) -> PreviewData:
+    """Tells how a file can be shown, and returns its text if it is one."""
+    source = find_source(connection, source_id)
+    try:
+        preview = read_preview(source, folder, name, jobs.get_browsing_drive(source))
+    except RemoteError:
+        jobs.close_browsing_drives()
+        raise
+    return PreviewData(
+        kind=preview.kind, size_bytes=preview.size_bytes, modified=preview.modified, text=preview.text,
+        is_truncated=preview.is_truncated,
+    )
+
+@api.get("/sources/{source_id}/files/content")
+def read_file_content(
+    source_id: int, request: Request, connection: ConnectionDependency, name: Annotated[str, Query(min_length=1)],
+    folder: str = "",
+) -> Response:
+    """Sends an image, PDF, video or audio file, so that the browser can show it. Supports ranges, which seeking needs."""
+    source = find_source(connection, source_id)
+    media = get_media_type(name)
+    if media is None:
+        raise HTTPException(415, "Browsers cannot show this type of file.")
+    kind, media_type = media
+    headers = {
+        "Content-Disposition": f"inline; filename*=UTF-8''{quote(name, safe='')}",
+        # Keeps other websites from showing the files.
+        "Cross-Origin-Resource-Policy": "same-origin",
+    }
+    if kind == "pdf":
+        headers["Content-Security-Policy"] = PDF_POLICY
+    elif media_type == "image/svg+xml":
+        headers["Content-Security-Policy"] = SVG_POLICY
+    if source.remote is None:
+        return FileResponse(find_local_file(source, folder, name), media_type=media_type, headers=headers)
+
+    # Every request connects to the server again, so PDF viewers should not ask for many small parts.
+    requested = request.headers.get("Range") if kind in ("video", "audio") else None
+    chosen: tuple[int, int] | None = None
+
+    def choose_range(size: int) -> tuple[int, int] | None:
+        nonlocal chosen
+        chosen = parse_range(requested, size)
+        return chosen
+
+    size, parts = open_download(source, folder, name, choose_range)
+    headers["Accept-Ranges"] = "bytes" if kind in ("video", "audio") else "none"
+    if chosen is None:
+        headers["Content-Length"] = str(size)
+        return StreamingResponse(parts, media_type=media_type, headers=headers)
+    start, end = chosen
+    headers |= {"Content-Length": str(end - start), "Content-Range": f"bytes {start}-{end - 1}/{size}"}
+    return StreamingResponse(parts, 206, media_type=media_type, headers=headers)
+
+def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """
+    Returns the first byte that a Range header asks for and the one to stop before.
+
+    Returns None if the whole file should be sent, which is always allowed, so unusual ranges are not supported.
+    """
+    match = re.fullmatch(r"bytes=([0-9]{1,18})-([0-9]{1,18})?", header or "")
+    if match is None:
+        return None
+    start = int(match[1])
+    end = size if match[2] is None else min(int(match[2]) + 1, size)
+    return (start, end) if start < end else None
+
 @api.post("/sources/{source_id}/files/delete")
 def delete_folder_items(
     source_id: int, data: ItemSelection, connection: ConnectionDependency, jobs: JobsDependency
@@ -978,7 +1063,8 @@ def create_app(database_path: str, host: str = DEFAULT_HOST, domain: str | None 
         response = await call_next(request)
         if is_api:
             response.headers["Cache-Control"] = "no-store"
-        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        # Some files have a policy of their own.
+        response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 

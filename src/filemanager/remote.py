@@ -463,16 +463,16 @@ class SshDrive(RemoteDrive):
         with self._sftp("get", path) as sftp:
             sftp.get(path, str(target))
 
-    def read_file(self, path: str) -> Iterator[bytes]:
+    def read_file(self, path: str, start: int = 0, end: int | None = None) -> Iterator[bytes]:
         with self._sftp("get", path) as sftp, sftp.open(path, "rb") as file:
-            size = file.stat().st_size or 0
+            stop = (file.stat().st_size or 0) if end is None else end
             # Waiting for the answer to each small request would be slow, so many are sent at once. It is not done for the
             # whole file, because everything that is not used yet stays in memory.
-            for start in range(0, size, READ_AHEAD_SIZE):
-                end = min(start + READ_AHEAD_SIZE, size)
-                parts = [(offset, min(READ_SIZE, end - offset)) for offset in range(start, end, READ_SIZE)]
+            for first in range(start, stop, READ_AHEAD_SIZE):
+                last = min(first + READ_AHEAD_SIZE, stop)
+                parts = [(offset, min(READ_SIZE, last - offset)) for offset in range(first, last, READ_SIZE)]
                 data = b"".join(file.readv(parts))
-                if len(data) != end - start:
+                if len(data) != last - first:
                     raise RemoteError(f"{path} could not be downloaded completely.")
                 yield data
 

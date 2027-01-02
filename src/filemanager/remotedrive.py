@@ -95,8 +95,13 @@ class RemoteDrive(ABC):
     def download(self, path: str, target: Path) -> None: ...
 
     @abstractmethod
-    def read_file(self, path: str) -> Iterator[bytes]:
-        """Downloads a file in parts, only as fast as they are used. Raises an OSError if it is not complete."""
+    def read_file(self, path: str, start: int = 0, end: int | None = None) -> Iterator[bytes]:
+        """
+        Downloads a file in parts, only as fast as they are used. Raises an OSError if it is not complete.
+
+        With start and end, only the bytes from start up to, but not including, end are downloaded. There has to be at
+        least one, and the file must not be shorter.
+        """
 
     @abstractmethod
     def remove_file(self, path: str) -> None: ...

@@ -415,11 +415,16 @@ class WebDavDrive(RemoteDrive):
             raise RemoteError(f"The server only listed {folder} itself.")
         return content
 
-    def _read_file(self, path: str, note: str = "", active: set[HTTPSConnection] | None = None) -> Iterator[bytes]:
-        """Downloads a file in parts. Raises a RemoteError at the end if it is not complete."""
-        with self._request("GET", self._to_url_path(path), path, active=active, note=note) as response:
+    def _read_file(
+        self, path: str, note: str = "", active: set[HTTPSConnection] | None = None, byte_range: str | None = None,
+    ) -> Iterator[bytes]:
+        """Downloads a file, or a range of it like 0-99, in parts. Raises a RemoteError at the end if it is not complete."""
+        headers = None if byte_range is None else {"Range": f"bytes={byte_range}"}
+        with self._request("GET", self._to_url_path(path), path, headers, active=active, note=note) as response:
             length = response.getheader("Content-Length")
-            if response.status != 200 or (length is None and not response.chunked):
+            if byte_range is not None and response.status != 206:
+                raise StatusError(f"{path} could not be opened, because the server cannot send parts of files.")
+            if response.status not in (200, 206) or (length is None and not response.chunked):
                 raise StatusError(f"{path} could not be downloaded, because the server did not tell its size.")
             count = 0
             while chunk := response.read(CHUNK_SIZE):
@@ -434,8 +439,9 @@ class WebDavDrive(RemoteDrive):
             for chunk in self._read_file(path):
                 file.write(chunk)
 
-    def read_file(self, path: str) -> Iterator[bytes]:
-        yield from self._read_file(path)
+    def read_file(self, path: str, start: int = 0, end: int | None = None) -> Iterator[bytes]:
+        is_complete = start == 0 and end is None
+        yield from self._read_file(path, byte_range=None if is_complete else f"{start}-{'' if end is None else end - 1}")
 
     def remove_file(self, path: str) -> None:
         # Nextcloud would also delete a folder with everything in it.

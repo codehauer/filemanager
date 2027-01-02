@@ -1,13 +1,18 @@
 import {keepPreviousData, useQuery} from '@tanstack/react-query';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {HStack} from '@astryxdesign/core/HStack';
+import {Icon} from '@astryxdesign/core/Icon';
+import {IconButton} from '@astryxdesign/core/IconButton';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
+import {FolderOpen} from 'lucide-react';
 import {useEffect, useState} from 'react';
 
-import {request, type SearchResults} from '../api';
+import {request, type FileLocation, type SearchResults} from '../api';
 import {Centered, FilePath, LoadError, useRun} from '../components';
 import {formatSize, plural} from '../format';
+import {PreviewDialog} from '../preview';
 import {useSource} from './SourcePage';
 
 /** Follows a value after it has not changed for a moment, instead of searching for every single letter. */
@@ -71,10 +76,11 @@ function describeEmpty(isSearchable: boolean, searched: string): {title: string;
 
 function ResultList({data}: {data: SearchResults}) {
   const run = useRun();
+  const [previewed, setPreviewed] = useState<FileLocation>();
   const count = data.is_limited ? `First ${data.results.length} files` : plural(data.results.length, 'file');
   return (
     <>
-      <Text type="supporting">{count} · best matches first · click to show a file in the file manager</Text>
+      <Text type="supporting">{count} · best matches first · click to open a file</Text>
       <div className="panel">
         <div className="scroll">
           <List hasDividers>
@@ -87,13 +93,26 @@ function ResultList({data}: {data: SearchResults}) {
                     {snippet.map((part, index) => (part.is_match ? <mark key={index}>{part.text}</mark> : part.text))}
                   </span>
                 }
-                endContent={<Text type="supporting">{formatSize(size_bytes)}</Text>}
-                onClick={() => void run(() => request('POST', `/files/${file.id}/show`), 'Could not show file')}
+                endContent={
+                  <HStack gap={2} vAlign="center">
+                    <Text type="supporting">{formatSize(size_bytes)}</Text>
+                    <IconButton
+                      label={`View ${file.path} in the file manager`}
+                      tooltip="View in file manager"
+                      size="sm"
+                      variant="ghost"
+                      icon={<Icon icon={FolderOpen} size="sm" />}
+                      onClick={() => void run(() => request('POST', `/files/${file.id}/show`), 'Could not show file')}
+                    />
+                  </HStack>
+                }
+                onClick={() => setPreviewed(file)}
               />
             ))}
           </List>
         </div>
       </div>
+      {previewed && <PreviewDialog file={previewed} files={data.results.map(({file}) => file)} onChange={setPreviewed} />}
     </>
   );
 }

@@ -10,12 +10,13 @@ import {HStack} from '@astryxdesign/core/HStack';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {Text} from '@astryxdesign/core/Text';
-import {CornerLeftUp, Download, Eye, File, FileQuestionMark, FileSymlink, Folder, RefreshCw, Trash2, type LucideIcon} from 'lucide-react';
+import {CornerLeftUp, Download, Eye, File, FileQuestionMark, FileSymlink, Folder, FolderOpen, RefreshCw, Trash2, type LucideIcon} from 'lucide-react';
 import {useRef, useState} from 'react';
 
-import {request, type DeletedItems, type FolderItem, type FolderItems} from '../api';
+import {downloadFile, request, type DeletedItems, type FileLocation, type FolderItem, type FolderItems} from '../api';
 import {Centered, ConfirmDialog, LoadError, useNotify, useRun, Working} from '../components';
 import {formatCount, formatDate, formatSize, plural, sum} from '../format';
+import {PreviewDialog} from '../preview';
 import {useSource} from './SourcePage';
 
 const ICONS: Record<FolderItem['kind'], LucideIcon> = {folder: Folder, file: File, link: FileSymlink, other: FileQuestionMark};
@@ -35,6 +36,7 @@ function FolderView({folder}: {folder: string}) {
   const notify = useNotify();
   const [selection, setSelection] = useState<ReadonlySet<string>>(new Set());
   const [asking, setAsking] = useState<FolderItem[]>();
+  const [previewed, setPreviewed] = useState<FileLocation>();
   const {data, error, isFetching, refetch} = useQuery({
     queryKey: ['files', source.id, folder],
     queryFn: () => request<FolderItems>('GET', `/sources/${source.id}/files?folder=${encodeURIComponent(folder)}`),
@@ -44,6 +46,8 @@ function FolderView({folder}: {folder: string}) {
   const items = data?.items ?? [];
   // The folder can change in the background, so only what is still in it counts as selected.
   const selected = items.filter(item => selection.has(item.name));
+
+  const locate = (name: string): FileLocation => ({source_id: source.id, folder, name});
 
   function open(path: string) {
     void navigate({
@@ -55,16 +59,6 @@ function FolderView({folder}: {folder: string}) {
 
   function show(name: string) {
     void run(() => request('POST', `/sources/${source.id}/files/show`, {folder, name}), 'Could not show file');
-  }
-
-  /** Leaves the download to the browser, which shows its progress. */
-  function download(name: string) {
-    const link = document.createElement('a');
-    link.href = `/api/sources/${source.id}/files/download?${new URLSearchParams({folder, name})}`;
-    link.download = name;
-    document.body.append(link);
-    link.click();
-    link.remove();
   }
 
   async function deleteItems(chosen: FolderItem[]) {
@@ -153,12 +147,21 @@ function FolderView({folder}: {folder: string}) {
             selected={selected}
             onSelect={setSelection}
             onOpen={name => open([...parts, name].join('/'))}
+            onPreview={name => setPreviewed(locate(name))}
             onShow={source.is_remote ? undefined : show}
-            onDownload={source.is_remote ? download : undefined}
+            onDownload={source.is_remote ? name => downloadFile(locate(name)) : undefined}
             onDelete={item => setAsking([item])}
           />
         )}
       </div>
+      {previewed && (
+        <PreviewDialog
+          file={previewed}
+          // Links are not followed, so they cannot be opened.
+          files={items.filter(item => item.kind === 'file').map(item => locate(item.name))}
+          onChange={setPreviewed}
+        />
+      )}
       {asking && (
         <ConfirmDialog
           title={asking.length > 1 ? 'Delete selected items' : asking[0]?.kind === 'folder' ? 'Delete folder' : 'Delete file'}
@@ -199,6 +202,7 @@ interface ItemListProps {
   selected: FolderItem[];
   onSelect: (names: ReadonlySet<string>) => void;
   onOpen: (name: string) => void;
+  onPreview: (name: string) => void;
   /** Only for sources on this computer. */
   onShow?: (name: string) => void;
   /** Only for remote sources. */
@@ -207,7 +211,7 @@ interface ItemListProps {
 }
 
 /** Only renders the rows that are visible, since a folder can have many thousands. */
-function ItemList({items, selected, onSelect, onOpen, onShow, onDownload, onDelete}: ItemListProps) {
+function ItemList({items, selected, onSelect, onOpen, onPreview, onShow, onDownload, onDelete}: ItemListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const names = new Set(selected.map(item => item.name));
   const isAll = selected.length === items.length;
@@ -260,7 +264,19 @@ function ItemList({items, selected, onSelect, onOpen, onShow, onDownload, onDele
                 <div className="grow" title={item.name}>
                   {isFolder ? (
                     // The row handles the click already, including the one that a button gets from the keyboard.
-                    <button type="button" className="folder-name">
+                    <button type="button" className="item-name is-folder">
+                      {item.name}
+                    </button>
+                  ) : item.kind === 'file' ? (
+                    <button
+                      type="button"
+                      className="item-name"
+                      onClick={event => {
+                        // The rest of the row selects the file.
+                        event.stopPropagation();
+                        onPreview(item.name);
+                      }}
+                    >
                       {item.name}
                     </button>
                   ) : (
@@ -276,13 +292,23 @@ function ItemList({items, selected, onSelect, onOpen, onShow, onDownload, onDele
                   {isFolder ? '' : formatSize(item.size_bytes)}
                 </Text>
                 <span className="row-actions" onClick={event => event.stopPropagation()}>
+                  {item.kind === 'file' && (
+                    <IconButton
+                      label={`Preview ${item.name}`}
+                      tooltip="Preview"
+                      size="sm"
+                      variant="ghost"
+                      icon={<Icon icon={Eye} size="sm" />}
+                      onClick={() => onPreview(item.name)}
+                    />
+                  )}
                   {onShow && !isFolder && (
                     <IconButton
                       label={`View ${item.name} in the file manager`}
                       tooltip="View in file manager"
                       size="sm"
                       variant="ghost"
-                      icon={<Icon icon={Eye} size="sm" />}
+                      icon={<Icon icon={FolderOpen} size="sm" />}
                       onClick={() => onShow(item.name)}
                     />
                   )}

@@ -5,7 +5,7 @@ Folders are given by their path within the source, which is empty for the source
 never followed, so nothing outside of the source can be reached.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 import os
 from pathlib import Path
 import posixpath
@@ -91,9 +91,13 @@ def show_item(source: Source, folder: str, name: str) -> None:
     check_folder(source, folder, None)
     show_in_file_manager(Path(join_path(source, folder, name)))
 
-def open_download(source: Source, folder: str, name: str) -> tuple[int, Iterator[bytes]]:
+def open_download(
+    source: Source, folder: str, name: str, choose_range: Callable[[int], tuple[int, int] | None] | None = None,
+) -> tuple[int, Generator[bytes]]:
     """
     Starts to download a file from a server. Returns its size and its content in parts.
+
+    choose_range gets the size and can return the first byte to download and the one to stop before.
 
     Uses a connection of its own, which is closed at the end, or once the iterator is not used anymore.
     """
@@ -106,10 +110,12 @@ def open_download(source: Source, folder: str, name: str) -> tuple[int, Iterator
         if not entry.is_file:
             raise RemoteError(f"{path} is not a file.")
 
-        def read() -> Iterator[bytes]:
+        byte_range = None if choose_range is None else choose_range(entry.size_bytes)
+
+        def read() -> Generator[bytes]:
             with drive:
                 yield b""
-                yield from drive.read_file(path)
+                yield from drive.read_file(path) if byte_range is None else drive.read_file(path, *byte_range)
 
         parts = read()
         # An iterator that was never started would not close the connection.

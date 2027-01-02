@@ -6,9 +6,10 @@ The terminal app is built with [Textual](https://textual.textualize.io/), the we
 
 ## Features
 
-- **Two interfaces**: a terminal app for the keyboard and a web app for the mouse, with the same features and the same index.
+- **Two interfaces**: a terminal app for the keyboard and a web app for the mouse, with the same features, except for the preview, and the same index.
 - **Sources**: register any folder under a name. Type the path or pick it in a folder browser.
 - **File browser**: go through all files and folders of a source, whether they are indexed or not, and delete the ones you do not need. View files in the file manager of your system, or download them from remote drives.
+- **Preview**: look at images, read PDFs and text files, and play videos and audio right in the web app: in the file browser, the duplicates, when comparing and in the search results.
 - **Remote drives**: add a folder on a [Hetzner Storage Box](https://www.hetzner.com/storage/storage-box/) or another SSH server, or on a [Hetzner Storage Share](https://www.hetzner.com/storage/storage-share/) or another Nextcloud as a source. The server hashes the files itself, so they are not downloaded.
 - **Background indexing**: files are hashed in a background thread with a live progress bar, so the UI keeps responding. Several sources can be indexed at once.
 - **Text recognition**: text in images is read with [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) while indexing and stored with the file. Optional, and can be turned off per source.
@@ -316,6 +317,8 @@ These are for the terminal app.
 - Deleting a source removes it and its files from the index only. The files on disk are kept.
 - The file browser shows what is on disk right now, including hidden files and trash folders, so the source does not have to be indexed. Symbolic links are shown but not followed, and deleting one keeps what it points to. Folders are deleted with everything in them, and their files are removed from the index of all sources. It does not check whether deleted files have another copy.
 - Files on remote sources can be downloaded from the file browser. The web app passes them on to your browser. The terminal app saves them in `~/Downloads`, continues in the background when you leave the file browser, and never overwrites existing files. Downloads that are not finished when it is quit are removed.
+- The preview of the web app shows what the browser supports. TIFF and HEIC images and some videos only work in some browsers, and Office documents cannot be shown. Everything else is shown as text if it looks like one, up to the first 512 KiB. Web pages are shown as text too, so that no scripts in them are run.
+- Previews of files on remote sources are passed on from the server without being saved. Symbolic links that lead out of the source are not opened.
 - The file browser refuses to delete the index and the environment filemanager itself runs in. Nothing can be deleted while the folder is being indexed or its DVDs are being converted.
 - Development folders are searched on disk, so the source does not have to be indexed. These are found:
   - by name: `.git`, `.venv`, `node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`, `.next`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.turbo`

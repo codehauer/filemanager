@@ -148,6 +148,23 @@ export interface FolderItems {
   unreadable_count: number;
 }
 
+/** Where a file is. The folder is relative to the source. */
+export interface FileLocation {
+  source_id: number;
+  folder: string;
+  name: string;
+}
+
+/** How a file can be shown. Only texts are included, everything else is loaded by the browser. */
+export interface FilePreview {
+  kind: 'image' | 'pdf' | 'video' | 'audio' | 'text' | 'none';
+  size_bytes: number;
+  /** Seconds since 1970, or 0 if unknown. */
+  modified: number;
+  text: string;
+  is_truncated: boolean;
+}
+
 export interface DeletedItems {
   deleted: string[];
   failed: {name: string; reason: string}[];
@@ -286,6 +303,20 @@ function readError(text: string): {detail?: string; fingerprint?: string} {
   } catch {
     return {};
   }
+}
+
+export function fileParameters({folder, name}: FileLocation): string {
+  return new URLSearchParams({folder, name}).toString();
+}
+
+/** Downloads a file from a remote source. Leaves it to the browser, which shows the progress. */
+export function downloadFile(file: FileLocation): void {
+  const link = document.createElement('a');
+  link.href = `/api/sources/${file.source_id}/files/download?${fileParameters(file)}`;
+  link.download = file.name;
+  document.body.append(link);
+  link.click();
+  link.remove();
 }
 
 export const sourcesQuery = queryOptions({

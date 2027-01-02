@@ -72,15 +72,20 @@
   box-sizing: border-box;
 }
 
-/* As wide as two buttons, so that the columns stay aligned in rows with only one. */
+/* As wide as three buttons, so that the columns stay aligned in rows with fewer. */
 .row-actions {
   display: flex;
   justify-content: flex-end;
   flex: none;
-  min-width: 64px;
+  min-width: 96px;
 }
 
-.folder-name {
+.row-buttons {
+  display: flex;
+  flex: none;
+}
+
+.item-name {
   display: block;
   max-width: 100%;
   padding: 0;
@@ -88,11 +93,84 @@
   background: none;
   color: inherit;
   font: inherit;
-  font-weight: 600;
   cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: pre;
+}
+
+.item-name:hover {
+  text-decoration: underline;
+}
+
+.item-name.is-folder {
+  font-weight: 600;
+}
+
+/* Always as high, so that the buttons stay in place when going through files. */
+.preview {
+  display: flex;
+  flex-direction: column;
+  height: calc(95dvh - 180px);
+  min-height: 200px;
+  background: var(--color-background-muted);
+}
+
+.preview-image {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: zoom-in;
+  overflow: hidden;
+}
+
+.preview-image > img {
+  width: 100%;
+  height: 100%;
+  object-fit: scale-down;
+}
+
+.preview-image.is-zoomed {
+  cursor: zoom-out;
+  overflow: auto;
+}
+
+/* The margin centers small images. Unlike with centering, big ones can still be scrolled to all sides. */
+.preview-image.is-zoomed > img {
+  flex: none;
+  width: auto;
+  height: auto;
+  max-width: none;
+  margin: auto;
+}
+
+.preview-frame,
+.preview-video {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: none;
+}
+
+.preview-text {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: var(--spacing-4);
+  overflow: auto;
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.preview-note {
+  padding: var(--spacing-2) var(--spacing-4);
+  border-top: 1px solid var(--color-border);
 }
 
 .row.is-selectable {
